@@ -44,6 +44,7 @@ struct EJitTieredCodePoolStats {
 class PeriodArrayRegistry;
 class EJitRuntimeState;
 struct EJitSharedTaskPoolState;
+struct EJitWorkerVerifyCapture;
 struct EJitVpFunctionInfo; // defined in EJitOptimizer.h (value-profile capture)
 enum class CompileTier : uint8_t;
 
@@ -117,6 +118,9 @@ struct SpecializationContext {
   SmallVector<uint32_t, 4> diagnosticVersions;
   mutable std::shared_ptr<EJitFoldSnapshot> foldSnapshot;
   mutable uint64_t diagnosticSnapshotEpoch = 0;
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  EJitWorkerVerifyCapture *workerVerify = nullptr;
+#endif
   struct DimInfo {
     std::string periodName;
     uint8_t cellIdx;

@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#include "EJitWorkerVerifier.h"
+#endif
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -214,8 +217,11 @@ evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
 
   // Stop at the declaration's value boundary. Never evaluate the initializer
   // or transfer witness authorization to its input SSA value.
-  if (isEJitLocalFreeDim(V) && Assumed.values.contains(V))
-    return APInt(V->getType()->getIntegerBitWidth(), 0);
+  if (isEJitLocalFreeDim(V)) {
+    auto It = Assumed.values.find(V);
+    if (It != Assumed.values.end())
+      return APInt(V->getType()->getIntegerBitWidth(), It->second);
+  }
 
   if (const auto *PN = dyn_cast<PHINode>(V)) {
     auto It = Assumed.phiInputs.find(PN);
@@ -1667,7 +1673,7 @@ const uint8_t *findPeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness) {
+    const PreservedPointerWitness *Witness, FoldSource *Source) {
   unsigned RejectionPriority = 0;
   auto Note = [&](const char *Reason, unsigned Priority = 1) {
     if (Witness && Witness->rejection &&
@@ -1702,6 +1708,7 @@ const uint8_t *findPeriodAbsoluteAddress(
 
   unsigned Matches = 0;
   const uint8_t *Candidate = nullptr;
+  FoldSource CandidateSource, DiscoveredSource, LightweightSource;
   // Kept apart so a discovered match never overrides or makes ambiguous a
   // match that exists without an allocation lookup.
   unsigned DiscoveredMatches = 0;
@@ -1769,6 +1776,7 @@ const uint8_t *findPeriodAbsoluteAddress(
             llvm::is_contained(FieldIt->second, FieldOffset) &&
             AccessSize <= std::numeric_limits<uintptr_t>::max() - Target) {
           Candidate = reinterpret_cast<const uint8_t *>(Target);
+          CandidateSource = {GV, PointeeBase};
           ++Matches;
           continue;
         }
@@ -1824,6 +1832,7 @@ const uint8_t *findPeriodAbsoluteAddress(
             periodConstFieldMap, DL, Assumed, Witness);
         if (!Rejection) {
           LightweightBases.push_back(PointeeBase);
+          LightweightSource = {GV, PointeeBase};
           continue;
         }
       } else if (!Bounds)
@@ -1854,9 +1863,11 @@ const uint8_t *findPeriodAbsoluteAddress(
       }
       if (Explicit) {
         Candidate = reinterpret_cast<const uint8_t *>(Target);
+        CandidateSource = {GV, PointeeBase};
         ++Matches;
       } else {
         DiscoveredCandidate = reinterpret_cast<const uint8_t *>(Target);
+        DiscoveredSource = {GV, PointeeBase};
         ++DiscoveredMatches;
       }
       continue;
@@ -1893,6 +1904,7 @@ const uint8_t *findPeriodAbsoluteAddress(
         continue;
     }
     Candidate = reinterpret_cast<const uint8_t *>(Target);
+    CandidateSource = {GV, 0};
     ++Matches;
   }
 
@@ -1902,8 +1914,11 @@ const uint8_t *findPeriodAbsoluteAddress(
   // authorized field; that alias/lifetime precondition is what prevents an
   // arbitrary map entry from winning. Cross-lifecycle or otherwise eligible
   // overlap remains ambiguous.
-  if (!Matches && DiscoveredMatches == 1)
+  if (!Matches && DiscoveredMatches == 1) {
+    if (Source)
+      *Source = DiscoveredSource;
     return DiscoveredCandidate;
+  }
   // Existing strict/legacy winners keep their precedence. A second global
   // name must not rescue strict rejection of the same pointer allocation.
   if (!Matches && !DiscoveredMatches && !LightweightBases.empty()) {
@@ -1921,6 +1936,8 @@ const uint8_t *findPeriodAbsoluteAddress(
         EJIT_DIAG_VERBOSE("period absolute load folded fn=%s "
                         "reason=lightweight-anchored-element-witness",
                         F.getName().str().c_str());
+      if (Source)
+        *Source = LightweightSource;
       return reinterpret_cast<const uint8_t *>(Target);
     }
     Note("ambiguous-lightweight-registration", 4);
@@ -1938,6 +1955,8 @@ const uint8_t *findPeriodAbsoluteAddress(
   }
   if (Matches != 1)
     return nullptr;
+  if (Source)
+    *Source = CandidateSource;
   return Candidate;
 }
 
@@ -1945,9 +1964,9 @@ Constant *tryReplacePeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
-    const PreservedPointerWitness *Witness) {
+    const PreservedPointerWitness *Witness, FoldSource *Source) {
   const uint8_t *Address = findPeriodAbsoluteAddress(
-      LI, F, gvMap, periodConstFieldMap, reg, DL, Assumed, Witness);
+      LI, F, gvMap, periodConstFieldMap, reg, DL, Assumed, Witness, Source);
   if (!Address)
     return nullptr;
   return Witness
@@ -2417,6 +2436,165 @@ Constant *tryReplacePhiWitness(
 ///                     address lies outside the object (see
 ///                     tryReplaceDirectGEP)
 ///   unsupported-type  — createConstantFromMemory cannot build the load type
+
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+namespace {
+constexpr unsigned MaxVerifyResidues = 16;
+
+// A single free dim may appear repeatedly, but only behind the same urem.
+// Do not extrapolate the zero witness into a runtime-dependent raw index.
+struct VerifyDomain {
+  const Value *slot = nullptr;
+  unsigned modulus = 1;
+  SmallPtrSet<const Value *, 32> visited;
+
+  bool collect(const Value *V, const EJitFreeDimAssumptions &Assumed,
+               unsigned Depth = 0) {
+    if (isa<Constant>(V))
+      return true;
+    if (Depth > kMaxAssumedEvalDepth || visited.size() >= 64)
+      return false;
+    if (!visited.insert(V).second)
+      return true;
+    auto *Op = dyn_cast<Operator>(V);
+    if (!Op || Assumed.values.contains(V) ||
+        isa<LoadInst, CallBase, PHINode>(V))
+      return false;
+    if (Op->getOpcode() == Instruction::URem &&
+        Assumed.values.contains(Op->getOperand(0))) {
+      auto *Mod = dyn_cast<ConstantInt>(Op->getOperand(1));
+      if (!Mod || Mod->getValue().getLimitedValue() < 2 ||
+          Mod->getValue().getLimitedValue() > MaxVerifyResidues)
+        return false;
+      unsigned M = Mod->getZExtValue();
+      if (slot && (slot != Op->getOperand(0) || modulus != M))
+        return false;
+      slot = Op->getOperand(0);
+      modulus = M;
+      return true;
+    }
+    for (const Use &U : Op->operands())
+      if (!collect(U.get(), Assumed, Depth + 1))
+        return false;
+    return true;
+  }
+};
+
+std::optional<uint64_t> verifyBits(Constant *C) {
+  if (auto *Int = dyn_cast<ConstantInt>(C))
+    return Int->getBitWidth() <= 64 ? std::optional(Int->getZExtValue())
+                                    : std::nullopt;
+  if (isa<ConstantPointerNull>(C))
+    return 0;
+  if (auto *Expr = dyn_cast<ConstantExpr>(C))
+    if (Expr->getOpcode() == Instruction::IntToPtr)
+      return verifyBits(Expr->getOperand(0));
+  return std::nullopt;
+}
+} // namespace
+
+void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
+                         Constant *Frozen, unsigned Ordinal, FoldSource Source,
+                         bool Absolute, const GVPeriodMap &Periods,
+                         PeriodArrayRegistry &Reg, const DataLayout &DL,
+                         const EJitFreeDimAssumptions &Assumed) {
+  auto It = Periods.find(Source.global);
+  if (It != Periods.end() && It->second.periodName != Capture.period)
+    return;
+
+  auto Uncovered = [&](const char *Reason) {
+    ++Capture.uncovered;
+    EJIT_DIAG_VERBOSE("[WORKER-VERIFY] uncovered fn=%s load=%u reason=%s",
+                      LI.getFunction()->getName().str().c_str(), Ordinal,
+                      Reason);
+  };
+  if (It == Periods.end())
+    return Uncovered("no-shared-period-source");
+  if (Capture.watches.size() >= EJitWorkerVerifyCapture::MaxWatches) {
+    ++Capture.dropped;
+    return;
+  }
+  auto Expected = verifyBits(Frozen);
+  auto *Ty = LI.getType();
+  unsigned Width = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() :
+                   Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty) : 0;
+  if (!Expected || LI.isAtomic() || LI.isVolatile() ||
+      (Width != 1 && Width != 8 && Width != 16 && Width != 32 && Width != 64))
+    return Uncovered("unsupported-load-type");
+  const unsigned Size = (Width + 7) / 8;
+  const auto *GV = Source.global;
+  if (GV->isThreadLocal() || LI.getPointerAddressSpace() != 0)
+    return Uncovered("non-shared-address-space");
+  const auto &Info = It->second;
+  uintptr_t Base = 0;
+  uint64_t Extent = 0;
+  EJitWorkerVerifyWatch Watch;
+  Watch.function = LI.getFunction()->getName().take_front(128).str();
+  Watch.object = GV->getName().take_front(128).str();
+  Watch.loadOrdinal = Ordinal;
+  Watch.width = Width;
+  Watch.littleEndian = DL.isLittleEndian();
+  Watch.expected = *Expected;
+
+  if (GV->getValueType()->isPointerTy()) {
+    uintptr_t Slot = reinterpret_cast<uintptr_t>(resolveBase(GV, Info, Reg));
+    if (!Slot || Slot % alignof(uintptr_t))
+      return Uncovered("invalid-pointer-slot");
+    if (!Absolute && LI.getPointerOperand()->stripPointerCasts() == GV &&
+        Size == sizeof(uintptr_t)) {
+      Watch.rootValue = true;
+      Watch.addresses.push_back(Slot);
+      Capture.watches.push_back(std::move(Watch));
+      return;
+    }
+    // A shared pointer slot alone gives neither object bounds nor lifetime.
+    // Read the pointee only if the existing registration pins an extent.
+    const auto *Bounds = Reg.getPointerPeriodBounds(GV->getName().str());
+    if (!Absolute || !Source.pointee || !Bounds ||
+        reinterpret_cast<uintptr_t>(Bounds->base) != Source.pointee)
+      return Uncovered("unknown-or-stale-pointee-extent");
+    Watch.rootSlot = Slot;
+    Watch.expectedRoot = Source.pointee;
+    Base = Source.pointee;
+    Extent = Bounds->size;
+  } else {
+    auto Object = getRegisteredNonPointerObject(GV, Info, Reg, DL);
+    if (!Object || resolveBase(GV, Info, Reg) != Object->base)
+      return Uncovered("unconfirmed-object-extent");
+    Base = reinterpret_cast<uintptr_t>(Object->base);
+    Extent = Object->size;
+  }
+
+  VerifyDomain Domain;
+  const auto *Ptr = LI.getPointerOperand();
+  if (!Domain.collect(Ptr, Assumed))
+    return Uncovered("unsupported-index-domain");
+  auto Trial = Assumed;
+  for (unsigned R = 0; R < Domain.modulus; ++R) {
+    if (Domain.slot)
+      Trial.values[Domain.slot] = R;
+    uintptr_t Address;
+    if (Absolute) {
+      auto Target = getAbsoluteTarget(Ptr, DL, Trial);
+      if (!Target)
+        return Uncovered("invalid-residue-address");
+      Address = static_cast<uintptr_t>(Target->getZExtValue());
+    } else {
+      auto Offset = accumulateFullOffset(DL, Ptr, Trial);
+      if (!Offset || *Offset > std::numeric_limits<uintptr_t>::max() - Base)
+        return Uncovered("invalid-residue-offset");
+      Address = Base + *Offset;
+    }
+    uint64_t Relative;
+    if (Address % Size ||
+        !absoluteRangeContains(Base, Extent, Address, Size, Relative))
+      return Uncovered("residue-out-of-bounds-or-unaligned");
+    Watch.addresses.push_back(Address);
+  }
+  Capture.watches.push_back(std::move(Watch));
+}
+#endif
+
 void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               PeriodArrayRegistry &reg, const DataLayout &DL,
                               const EJitFreeDimAssumptions &Assumed) {

@@ -33,6 +33,7 @@ OPTIONAL_APIS = (
     "dump_all_asm",
     "ejit_print_period_const_ranking",
     "ejit_print_mayconst_ranking",
+    "ejit_worker_verify_dump",
     "ejit_vp_get_stats",
     "ejit_reuse_diag_print",
     "ejit_reuse_diag_print_summary",
