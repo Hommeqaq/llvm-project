@@ -44,7 +44,7 @@ struct EJitTieredCodePoolStats {
 class PeriodArrayRegistry;
 class EJitRuntimeState;
 struct EJitSharedTaskPoolState;
-struct EJitWorkerVerifyCapture;
+struct EJitAsanCapture;
 struct EJitVpFunctionInfo; // defined in EJitOptimizer.h (value-profile capture)
 enum class CompileTier : uint8_t;
 
@@ -118,8 +118,11 @@ struct SpecializationContext {
   SmallVector<uint32_t, 4> diagnosticVersions;
   mutable std::shared_ptr<EJitFoldSnapshot> foldSnapshot;
   mutable uint64_t diagnosticSnapshotEpoch = 0;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  EJitWorkerVerifyCapture *workerVerify = nullptr;
+#ifdef EJIT_ASAN
+  EJitAsanCapture *asanCapture = nullptr;
+  /// When set (ejit_enable_asan_mode() before ejit_init), the pipeline-end
+  /// emitter inserts the entry-check stub for captured bound folds.
+  bool asanEntryChecks = false;
 #endif
   struct DimInfo {
     std::string periodName;

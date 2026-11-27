@@ -3,8 +3,8 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "EJitCodePoolCounters.h"
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-#include "EJitWorkerVerifier.h"
+#ifdef EJIT_ASAN
+#include "EJitAsan.h"
 #endif
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -563,17 +563,28 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
   // blob. Every attached facade must make the same opt-in decision.
   sharedPool_.setRepresentativeSharingEnabled(repGroups_ != nullptr);
   sharedPool_.setPeriodConstRankingCallback(&sharedPeriodConstRankingThunk, this);
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  sharedPool_.setWorkerVerifyCallbacks(
+#ifdef EJIT_ASAN
+  sharedPool_.setAsanCallbacks(
       [](void *Ctx, const EJitCompileRequest &Req, void **Fn) {
         auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
-        *Fn = Driver->compileNow(Req, /*CollectVerify=*/true);
+        *Fn = Driver->compileNow(Req, /*CollectAsan=*/true);
         return *Fn != nullptr;
       },
       [](void *Ctx, bool Dump) {
         auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
-        if (Driver->workerVerifier_)
-          Driver->workerVerifier_->idle(Driver->sharedPool_, Dump);
+        if (!Driver->asan_)
+          return;
+        // Same platform primitive as the worker loop's per-round yield, so a
+        // verifier slice feeds the watchdog exactly like the loop; report
+        // rows pace themselves with the verifier's fixed yield delay.
+        auto Delay = [](void *, uint32_t Ticks) { EJitSreTask::delay(Ticks); };
+        // The pool calls this either from its worker idle path (the periodic
+        // scan, Dump=false) or directly from ejit_asan_dump() (the
+        // synchronous report, Dump=true, in the caller's context).
+        if (Dump)
+          Driver->asan_->dumpNow(Driver->sharedPool_, Delay);
+        else
+          Driver->asan_->idle(Driver->sharedPool_, Delay);
       },
       this);
 #endif
@@ -688,16 +699,16 @@ bool EJitCompileDriver::sharedOwnerElected(void *ctx) {
   auto *Driver = static_cast<EJitCompileDriver *>(ctx);
   if (!Driver->ensureJitEngine())
     return false;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  Driver->workerVerifier_ = std::make_unique<EJitWorkerVerifier>();
+#ifdef EJIT_ASAN
+  Driver->asan_ = std::make_unique<EJitAsan>();
 #endif
   return true;
 }
 
 void EJitCompileDriver::sharedOwnerReleased(void *ctx) {
   auto *Driver = static_cast<EJitCompileDriver *>(ctx);
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  Driver->workerVerifier_.reset();
+#ifdef EJIT_ASAN
+  Driver->asan_.reset();
 #endif
   Driver->releaseJitEngine();
 }
@@ -2156,7 +2167,7 @@ void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
 void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
                                      const EJitCompileRequest *request,
-                                     [[maybe_unused]] bool CollectVerify) {
+                                     [[maybe_unused]] bool CollectAsan) {
   auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
 #ifdef EJIT_SRE_TASKPOOL_TESTING
   if (repGroups_ && tier == kEJitTierPgoUse) {
@@ -2251,15 +2262,15 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  EJitWorkerVerifyCapture VerifyCapture;
-  VerifyCapture.period = EJIT_WORKER_VERIFY_PERIOD;
-  if (CollectVerify && request && workerVerifier_)
-    for (const auto &Dim : ctx.dimensions)
-      if (Dim.periodName == VerifyCapture.period) {
-        ctx.workerVerify = &VerifyCapture;
-        break;
-      }
+#ifdef EJIT_ASAN
+  // All-period capture: every worker compile whose request collects verifier
+  // data records every coverable fold of every registered period; each watch
+  // carries its own source period for the dump rows.
+  EJitAsanCapture VerifyCapture;
+  if (CollectAsan && request && asan_) {
+    ctx.asanCapture = &VerifyCapture;
+  }
+  ctx.asanEntryChecks = config_.enableAsanEntryChecks;
 #endif
   if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
     const std::string Reason = toString(std::move(Err));
@@ -2804,9 +2815,9 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   }
 
   void *funcPtr = *addrOrErr;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  if (ctx.workerVerify)
-    workerVerifier_->onCompiled(*request, reinterpret_cast<uintptr_t>(funcPtr),
+#ifdef EJIT_ASAN
+  if (ctx.asanCapture)
+    asan_->onCompiled(*request, reinterpret_cast<uintptr_t>(funcPtr),
                                 std::move(VerifyCapture));
 #endif
 
@@ -2929,14 +2940,14 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 }
 
 void *EJitCompileDriver::compileNow(const EJitCompileRequest &req,
-                                    bool CollectVerify) {
+                                    bool CollectAsan) {
   if (!EJitSharedTaskPool::validCompileRequest(req))
     return nullptr;
-  return compileNowValidated(req, CollectVerify);
+  return compileNowValidated(req, CollectAsan);
 }
 
 void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req,
-                                             bool CollectVerify) {
+                                             bool CollectAsan) {
   // PGO tier rides in req.funcIndex's top 2 bits (EJitTaskPoolTypes.h). Strip it to
   // recover the real funcIndex - the loader lookup and cacheKey must NOT carry
   // tier (Tier-1 and Tier-2 of the same (funcIndex, dims) share one cacheKey,
@@ -2999,7 +3010,7 @@ void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req,
     if (Failed) return nullptr; // raced a terminal decision: no new source read
   }
   void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req,
-                         CollectVerify);
+                         CollectAsan);
   if (repGroups_ && tier == kEJitTierPgoUse) {
     bool Terminal = false;
     if (!Fn) {
@@ -3074,9 +3085,9 @@ void EJitCompileDriver::notifyTaskpoolPublished(const EJitCompileRequest &req,
       }
     unlockRepGroups();
   }
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  if (workerVerifier_)
-    workerVerifier_->onPublished(req, published);
+#ifdef EJIT_ASAN
+  if (asan_)
+    asan_->onPublished(req, published);
 #endif
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   const uint32_t AuditTier = decodeReqTier(req.funcIndex);

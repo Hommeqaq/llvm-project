@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-#include "EJitWorkerVerifier.h"
+#ifdef EJIT_ASAN
+#include "EJitAsan.h"
 #endif
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -2354,7 +2354,8 @@ Constant *tryReplacePhiWitness(
     LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
     PeriodArrayRegistry &Registry, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed,
-    const StringMap<uint8_t> *LocalPeriods) {
+    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source = nullptr,
+    EJitFreeDimAssumptions *EffAssumed = nullptr) {
   if (!LI->isSimple() || !LI->getType()->isIntegerTy() ||
       LI->getType()->getIntegerBitWidth() > 64)
     return nullptr;
@@ -2402,12 +2403,19 @@ Constant *tryReplacePhiWitness(
           Selected.selectInputs[SI] =
               TrueArm ? SI->getTrueValue() : SI->getFalseValue();
     }
+    FoldSource WitnessSource;
     Constant *C = tryReplacePeriodAbsoluteAddress(
-        LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected);
-    if (!C && GV && Global != Globals.end())
+        LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected,
+        Source ? &WitnessSource : nullptr);
+    if (C && Source)
+      *Source = WitnessSource;
+    if (!C && GV && Global != Globals.end()) {
       C = tryReplaceLocalWitnessGEP(LI, LI->getPointerOperand(), GV,
                                     Global->second, Fields, Registry, DL,
                                     Selected, Cell);
+      if (C && Source)
+        *Source = {GV, 0};
+    }
     if (!C || (Common && Common != C)) {
       EJIT_DIAG_DEBUG("phi-witness missed fn=%s reason=%s",
                       LI->getFunction()->getName().str().c_str(),
@@ -2416,6 +2424,10 @@ Constant *tryReplacePhiWitness(
     }
     Common = C;
   }
+  // Every feasible edge agreed on Common, so the last witness's PHI binding
+  // is a valid evaluation context for the verifier's residue enumeration.
+  if (EffAssumed)
+    *EffAssumed = Selected;
   EJIT_DIAG_DEBUG("phi-witness folded fn=%s witnesses=%u",
                   LI->getFunction()->getName().str().c_str(), Witnesses);
   return Common;
@@ -2437,44 +2449,74 @@ Constant *tryReplacePhiWitness(
 ///                     tryReplaceDirectGEP)
 ///   unsupported-type  — createConstantFromMemory cannot build the load type
 
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#ifdef EJIT_ASAN
 namespace {
-constexpr unsigned MaxVerifyResidues = 16;
+// Widest remainder domain a watch may enumerate; the per-residue sticky
+// record arrays in EJitAsanWatch are sized to this.
+constexpr unsigned MaxAsanResidues = EJitAsanWatch::MaxResidues;
 
 // A single free dim may appear repeatedly, but only behind the same urem.
 // Do not extrapolate the zero witness into a runtime-dependent raw index.
 struct VerifyDomain {
   const Value *slot = nullptr;
   unsigned modulus = 1;
+  uint8_t arg = 0xFF; // driving free-dim parameter index; 0xFF = constant
   SmallPtrSet<const Value *, 32> visited;
 
   bool collect(const Value *V, const EJitFreeDimAssumptions &Assumed,
-               unsigned Depth = 0) {
+               unsigned Depth = 0, bool AllowArgs = false) {
     if (isa<Constant>(V))
       return true;
     if (Depth > kMaxAssumedEvalDepth || visited.size() >= 64)
       return false;
     if (!visited.insert(V).second)
       return true;
+    // A PHI bound in Assumed.phiInputs stands for its bound incoming value
+    // under the witness the fold proved — the same binding evalWithAssumed
+    // resolves when evaluating trial addresses. Recurse on the binding so a
+    // phi-witness fold keeps its residue domain; an unbound PHI stays
+    // non-enumerable, like a Load or Call below.
+    if (const auto *PN = dyn_cast<PHINode>(V)) {
+      auto It = Assumed.phiInputs.find(PN);
+      return It != Assumed.phiInputs.end() &&
+             collect(It->second, Assumed, Depth + 1, AllowArgs);
+    }
     auto *Op = dyn_cast<Operator>(V);
-    if (!Op || Assumed.values.contains(V) ||
-        isa<LoadInst, CallBase, PHINode>(V))
+    if (!Op) {
+      // Bound-pointer capture only: a bare Argument outside Assumed.values is
+      // a bound-argument leaf whose runtime value is fixed for this
+      // specialization — nothing to enumerate, so the domain stays valid.
+      return AllowArgs && isa<Argument>(V);
+    }
+    if (Assumed.values.contains(V) || isa<LoadInst, CallBase>(V))
       return false;
     if (Op->getOpcode() == Instruction::URem &&
         Assumed.values.contains(Op->getOperand(0))) {
       auto *Mod = dyn_cast<ConstantInt>(Op->getOperand(1));
       if (!Mod || Mod->getValue().getLimitedValue() < 2 ||
-          Mod->getValue().getLimitedValue() > MaxVerifyResidues)
+          Mod->getValue().getLimitedValue() > MaxAsanResidues)
         return false;
       unsigned M = Mod->getZExtValue();
       if (slot && (slot != Op->getOperand(0) || modulus != M))
         return false;
       slot = Op->getOperand(0);
       modulus = M;
+      // Report which function parameter drives the index: the free-dim value
+      // is either the argument itself or a local marker wrapping it.
+      auto *A = dyn_cast<Argument>(slot);
+      if (!A)
+        if (auto *Call = dyn_cast<CallInst>(slot))
+          if (Call->arg_size() == 1)
+            A = dyn_cast<Argument>(Call->getArgOperand(0));
+      arg = A ? static_cast<uint8_t>(A->getArgNo()) : 0xFF;
       return true;
     }
     for (const Use &U : Op->operands())
-      if (!collect(U.get(), Assumed, Depth + 1))
+      // Propagate AllowArgs: a bound-pointer capture walks GEP chains down
+      // to the bound ARGUMENT leaf, which is only accepted as a fixed leaf
+      // under AllowArgs — dropping it here rejected every nonzero-offset
+      // bound fold's domain as unsupported.
+      if (!collect(U.get(), Assumed, Depth + 1, AllowArgs))
         return false;
     return true;
   }
@@ -2493,24 +2535,23 @@ std::optional<uint64_t> verifyBits(Constant *C) {
 }
 } // namespace
 
-void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
-                         Constant *Frozen, unsigned Ordinal, FoldSource Source,
-                         bool Absolute, const GVPeriodMap &Periods,
-                         PeriodArrayRegistry &Reg, const DataLayout &DL,
-                         const EJitFreeDimAssumptions &Assumed) {
+void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
+                 Constant *Frozen, FoldSource Source, bool Absolute,
+                 const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
+                 const DataLayout &DL,
+                 const EJitFreeDimAssumptions &Assumed) {
   auto It = Periods.find(Source.global);
   if (It != Periods.end() && It->second.periodName != Capture.period)
     return;
 
   auto Uncovered = [&](const char *Reason) {
     ++Capture.uncovered;
-    EJIT_DIAG_VERBOSE("[WORKER-VERIFY] uncovered fn=%s load=%u reason=%s",
-                      LI.getFunction()->getName().str().c_str(), Ordinal,
-                      Reason);
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+                      LI.getFunction()->getName().str().c_str(), Reason);
   };
   if (It == Periods.end())
     return Uncovered("no-shared-period-source");
-  if (Capture.watches.size() >= EJitWorkerVerifyCapture::MaxWatches) {
+  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
     ++Capture.dropped;
     return;
   }
@@ -2528,10 +2569,10 @@ void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
   const auto &Info = It->second;
   uintptr_t Base = 0;
   uint64_t Extent = 0;
-  EJitWorkerVerifyWatch Watch;
+  EJitAsanWatch Watch;
   Watch.function = LI.getFunction()->getName().take_front(128).str();
   Watch.object = GV->getName().take_front(128).str();
-  Watch.loadOrdinal = Ordinal;
+  Watch.period = It->second.periodName;
   Watch.width = Width;
   Watch.littleEndian = DL.isLittleEndian();
   Watch.expected = *Expected;
@@ -2543,6 +2584,8 @@ void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
     if (!Absolute && LI.getPointerOperand()->stripPointerCasts() == GV &&
         Size == sizeof(uintptr_t)) {
       Watch.rootValue = true;
+      // The compared member is the pointer slot itself.
+      Watch.objectBase = Slot;
       Watch.addresses.push_back(Slot);
       Capture.watches.push_back(std::move(Watch));
       return;
@@ -2569,6 +2612,11 @@ void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
   const auto *Ptr = LI.getPointerOperand();
   if (!Domain.collect(Ptr, Assumed))
     return Uncovered("unsupported-index-domain");
+  Watch.freeArg = Domain.arg;
+  // The report row's offset is relative to this base: the registered
+  // object/array base for value folds, the pointee base for fields behind a
+  // shared pointer (changed-root rows re-pin to the slot at print time).
+  Watch.objectBase = Base;
   auto Trial = Assumed;
   for (unsigned R = 0; R < Domain.modulus; ++R) {
     if (Domain.slot)
@@ -2590,6 +2638,88 @@ void captureWorkerVerify(EJitWorkerVerifyCapture &Capture, LoadInst &LI,
         !absoluteRangeContains(Base, Extent, Address, Size, Relative))
       return Uncovered("residue-out-of-bounds-or-unaligned");
     Watch.addresses.push_back(Address);
+  }
+  Capture.watches.push_back(std::move(Watch));
+}
+
+// Bound-pointer capture (slice-2 extension): a fold of a borrowed
+// bound-pointer pointee. Product discipline: a bound pointee is heap memory
+// whose lifetime spans the active specialization version (a stack address
+// would be reused after return and produce false mismatches). The report row
+// pins the member with object=bound@<rawPtr> offset=<bytes> and kind=bound;
+// a runtime-borrowed buffer has no source symbol to name.
+void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
+                      Constant *Frozen, const uint8_t *Data,
+                      uint32_t DataSize, StringRef PeriodName,
+                      const AssumedArgMap &BoundArguments,
+                      const DataLayout &DL,
+                      const EJitFreeDimAssumptions &Assumed) {
+  auto Uncovered = [&](const char *Reason) {
+    ++Capture.uncovered;
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+                      LI.getFunction()->getName().str().c_str(), Reason);
+  };
+  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
+    ++Capture.dropped;
+    return;
+  }
+  auto Expected = verifyBits(Frozen);
+  auto *Ty = LI.getType();
+  unsigned Width = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() :
+                   Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty) : 0;
+  if (!Expected || LI.isAtomic() || LI.isVolatile() ||
+      (Width != 1 && Width != 8 && Width != 16 && Width != 32 && Width != 64))
+    return Uncovered("unsupported-load-type");
+  const unsigned Size = (Width + 7) / 8;
+  EJitAsanWatch Watch;
+  Watch.function = LI.getFunction()->getName().take_front(128).str();
+  Watch.object = "bound";
+  Watch.period = PeriodName.empty() ? StringRef("bound") : PeriodName;
+  Watch.objectBase = reinterpret_cast<uintptr_t>(Data);
+  Watch.bound = true;
+  Watch.width = Width;
+  Watch.littleEndian = DL.isLittleEndian();
+  Watch.expected = *Expected;
+
+  VerifyDomain Domain;
+  const auto *Ptr = LI.getPointerOperand();
+  if (!Domain.collect(Ptr, Assumed, /*Depth=*/0, /*AllowArgs=*/true))
+    return Uncovered("unsupported-index-domain");
+  Watch.freeArg = Domain.arg;
+  auto Trial = Assumed;
+  const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
+  for (unsigned R = 0; R < Domain.modulus; ++R) {
+    if (Domain.slot)
+      Trial.values[Domain.slot] = R;
+    auto Offset = getBoundPointerOffset(Ptr, BoundArguments, DL, Trial);
+    if (!Offset || *Offset > DataSize)
+      return Uncovered("invalid-residue-offset");
+    const uintptr_t Address = Base + *Offset;
+    uint64_t Relative;
+    if (Address % Size ||
+        !absoluteRangeContains(Base, DataSize, Address, Size, Relative))
+      return Uncovered("residue-out-of-bounds-or-unaligned");
+    Watch.addresses.push_back(Address);
+    // Entry-stub record for constant-offset bound folds (modulus == 1):
+    // the specialized entry can re-load this field through the CURRENT
+    // bound argument — the only place the actual family member is
+    // observable. Recorded regardless of the runtime mode; the pipeline-end
+    // emitter decides whether to emit the stub. Residue-driven folds
+    // (modulus > 1) stay worker-probe-only: the stub would have to
+    // recompute the free-dim index per call.
+    if (Domain.modulus == 1 && R == 0) {
+      if (const auto *RootArg = findRootArgument(Ptr)) {
+        EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
+        EF.function = Watch.function;
+        EF.period = Watch.period;
+        EF.argNo = static_cast<uint32_t>(RootArg->getArgNo());
+        EF.byteOffset = static_cast<uint64_t>(*Offset);
+        EF.expected = *Expected;
+        EF.width = static_cast<uint8_t>(Width);
+        EF.align = static_cast<uint8_t>(LI.getAlign().value());
+        EF.siteId = kEJitAsanNoSite;
+      }
+    }
   }
   Capture.watches.push_back(std::move(Watch));
 }

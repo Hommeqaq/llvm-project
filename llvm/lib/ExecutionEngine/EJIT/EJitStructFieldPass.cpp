@@ -2,6 +2,9 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #include "EJitFieldFoldUtils.h"
+#ifdef EJIT_ASAN
+#include "EJitAsan.h"
+#endif
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -50,15 +53,13 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   SmallVector<Replacement, 8> Roots;
   SmallVector<LoadInst *, 16> PendingFields;
   SmallVector<Replacement, 16> replacements;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  unsigned Ordinal = 0;
-  DenseMap<const LoadInst *, unsigned> Ordinals;
-  auto Capture = [&](LoadInst &LI, Constant *C, FoldSource Source,
-                     bool Absolute) {
-    if (workerVerify_)
-      captureWorkerVerify(*workerVerify_, LI, C, Ordinals.lookup(&LI), Source,
-                          Absolute, gvPeriodMap_, registry_, DL,
-                          freeDimAssumptions_);
+#ifdef EJIT_ASAN
+  auto Capture = [&](LoadInst &LI, Constant *C, FoldSource Source, bool Absolute,
+                     const EJitFreeDimAssumptions *EffAssumed = nullptr) {
+    if (asanCapture_)
+      captureAsan(*asanCapture_, LI, C, Source, Absolute,
+                          gvPeriodMap_, registry_, DL,
+                          EffAssumed ? *EffAssumed : freeDimAssumptions_);
   };
 #endif
 #ifdef EJIT_DIAG_ENABLE
@@ -77,10 +78,6 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       auto *LI = dyn_cast<LoadInst>(&I);
       if (!LI)
         continue;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-      if (workerVerify_)
-        Ordinals.try_emplace(LI, ++Ordinal);
-#endif
 #ifdef EJIT_DIAG_ENABLE
       ++totalLoads;
 #endif
@@ -91,7 +88,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // rounds, including when the field access lives in a non-inlined helper.
       if (Constant *C = tryReplacePeriodPointerBase(
               LI, gvPeriodMap_, registry_, DL)) {
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#ifdef EJIT_ASAN
         Capture(*LI, C, {findRootGV(LI->getPointerOperand()), 0}, false);
 #endif
         Roots.push_back({LI, C});
@@ -115,27 +112,41 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // Try each access pattern in order.
       [[maybe_unused]] FoldSource Source;
       FoldSource *Observed = nullptr;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-      if (workerVerify_)
+#ifdef EJIT_ASAN
+      if (asanCapture_)
         Observed = &Source;
 #endif
       Constant *C = tryReplacePeriodAbsoluteAddress(
           LI, F, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
           freeDimAssumptions_, Observed);
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#ifdef EJIT_ASAN
       const bool Absolute = C != nullptr;
 #endif
 
       // Pattern 0: an ejit_bound_ptr parameter. Only the marked load is read
       // from the shared object; the pointer argument and all dynamic fields
       // remain live inputs to the specialization.
+      [[maybe_unused]] bool BoundFold = false;
       if (!C) {
         for (const BoundPointerState &State : boundStates_) {
           C = tryReplaceBoundPointer(LI, State.view.rawPtr, State.view.size,
                                      State.boundArguments, DL,
                                      freeDimAssumptions_);
-          if (C)
+          if (C) {
+#ifdef EJIT_ASAN
+            if (asanCapture_) {
+              captureBoundAsan(*asanCapture_, *LI, C,
+                                        State.view.rawPtr, State.view.size,
+                                        State.periodName,
+                                        State.boundArguments, DL,
+                                        freeDimAssumptions_);
+              // The generic capture below cannot describe a borrowed pointee
+              // (no source GV); skip it for this fold.
+              BoundFold = true;
+            }
+#endif
             break;
+          }
         }
       }
 
@@ -165,8 +176,9 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
         C = tryReplaceIndirect(LI, PtrOp, gvPeriodMap_, registry_, DL);
 
       if (C) {
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-        Capture(*LI, C, Source, Absolute);
+#ifdef EJIT_ASAN
+        if (!BoundFold)
+          Capture(*LI, C, Source, Absolute);
 #endif
         replacements.push_back({LI, C});
       } else
@@ -184,8 +196,8 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   for (LoadInst *LI : PendingFields) {
     [[maybe_unused]] FoldSource Source;
     FoldSource *Observed = nullptr;
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-    if (workerVerify_)
+#ifdef EJIT_ASAN
+    if (asanCapture_)
       Observed = &Source;
 #endif
     Constant *C = Roots.empty() ? nullptr
@@ -193,17 +205,33 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
                                       LI, F, gvPeriodMap_, periodConstFieldMap_,
                                       registry_, DL, freeDimAssumptions_,
                                       Observed);
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#ifdef EJIT_ASAN
     const bool Absolute = C != nullptr;
+    // PHI-witness exports: the fold's source and the PHI binding the
+    // residue enumeration must evaluate under (each feasible edge agrees
+    // on the folded value, so the last witness binding is a valid context).
+    FoldSource PhiSource;
+    EJitFreeDimAssumptions PhiAssumed;
 #endif
     if (!C)
       C = tryReplacePhiWitness(
           LI, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
           freeDimAssumptions_,
-          F.getName() == boundRootFunction_ ? &localWitnessPeriods_ : nullptr);
+          F.getName() == boundRootFunction_ ? &localWitnessPeriods_ : nullptr
+#ifdef EJIT_ASAN
+              ,
+              asanCapture_ ? &PhiSource : nullptr,
+              asanCapture_ ? &PhiAssumed : nullptr
+#endif
+      );
     if (C) {
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-      Capture(*LI, C, Source, Absolute);
+#ifdef EJIT_ASAN
+      if (!Absolute)
+        // Folded through the witness path: Source was never filled by the
+        // absolute attempt, so use the exported witness source and binding.
+        Capture(*LI, C, PhiSource, /*Absolute=*/false, &PhiAssumed);
+      else
+        Capture(*LI, C, Source, Absolute);
 #endif
       replacements.push_back({LI, C});
     }

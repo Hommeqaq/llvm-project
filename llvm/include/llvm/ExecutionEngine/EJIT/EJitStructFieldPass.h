@@ -11,7 +11,7 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 
-struct EJitWorkerVerifyCapture;
+struct EJitAsanCapture;
 
 /// PASS6: JIT-time specialization pass. Scans the module for load instructions
 /// with !ejit.period_const metadata, reads the actual runtime values from process
@@ -23,15 +23,15 @@ public:
   using EJitFieldFoldSupport::EJitFieldFoldSupport;
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  void setWorkerVerifyCapture(EJitWorkerVerifyCapture *Capture) {
-    workerVerify_ = Capture;
+#ifdef EJIT_ASAN
+  void setAsanCapture(EJitAsanCapture *Capture) {
+    asanCapture_ = Capture;
   }
 #endif
 
 private:
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
-  EJitWorkerVerifyCapture *workerVerify_ = nullptr;
+#ifdef EJIT_ASAN
+  EJitAsanCapture *asanCapture_ = nullptr;
 #endif
 };
 } // namespace llvm::ejit

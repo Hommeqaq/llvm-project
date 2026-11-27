@@ -129,22 +129,27 @@ Constant *tryReplacePhiWitness(
     LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
     PeriodArrayRegistry &Registry, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed,
-    const StringMap<uint8_t> *LocalPeriods);
+    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source = nullptr,
+    EJitFreeDimAssumptions *EffAssumed = nullptr);
 
 void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               PeriodArrayRegistry &reg, const DataLayout &DL,
                               const EJitFreeDimAssumptions &Assumed);
 
-#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#ifdef EJIT_ASAN
 namespace llvm::ejit {
-struct EJitWorkerVerifyCapture;
+struct EJitAsanCapture;
 }
-void captureWorkerVerify(llvm::ejit::EJitWorkerVerifyCapture &Capture,
-                         LoadInst &LI, Constant *Frozen, unsigned Ordinal,
-                         FoldSource Source, bool Absolute,
-                         const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
-                         const DataLayout &DL,
-                         const EJitFreeDimAssumptions &Assumed);
+void captureAsan(llvm::ejit::EJitAsanCapture &Capture, LoadInst &LI,
+                 Constant *Frozen, FoldSource Source, bool Absolute,
+                 const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
+                 const DataLayout &DL, const EJitFreeDimAssumptions &Assumed);
+void captureBoundAsan(llvm::ejit::EJitAsanCapture &Capture, LoadInst &LI,
+                      Constant *Frozen, const uint8_t *Data, uint32_t DataSize,
+                      StringRef PeriodName,
+                      const AssumedArgMap &BoundArguments,
+                      const DataLayout &DL,
+                      const EJitFreeDimAssumptions &Assumed);
 #endif
 } // namespace llvm::ejit::fieldfold
 
