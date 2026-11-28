@@ -84,9 +84,19 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName) {
   return kEJitAsanNoSlot;
 }
 
+void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
+  if (Slot >= EJIT_ASAN_MAX_SLOTS || Bound == 0)
+    return;
+  EJitAsanSlot &S = gEJitAsanState.slots[Slot];
+  uint32_t Cur = S.boundCount.loadRelaxed();
+  while (Bound > Cur && !S.boundCount.compareExchange(Cur, Bound))
+    if (Cur >= Bound)
+      break; // Lost the race to a writer that already raised the maximum.
+}
+
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
-                             StringRef Period, uint8_t Tier, uint8_t ArgNo,
-                             uint8_t Width, uint8_t FieldAlign,
+                             StringRef Period, uint8_t Kind, uint8_t Tier,
+                             uint8_t ArgNo, uint8_t Width, uint8_t FieldAlign,
                              uint64_t ByteOffset, uint64_t Expected) {
   EJitAsanState &St = gEJitAsanState;
   const uint32_t Id = St.siteCounter.loadRelaxed();
@@ -96,6 +106,7 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
   EJitAsanSite &S = St.sites[Id];
   ejitAsanCopyName(S.function, sizeof(S.function), Function);
   ejitAsanCopyName(S.period, sizeof(S.period), Period);
+  S.kind = Kind;
   S.gen = 0;
   S.slot = Slot;
   S.tier = Tier;
@@ -104,6 +115,9 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
   S.fieldAlign = FieldAlign;
   S.byteOffset = ByteOffset;
   S.expected = Expected;
+  // Seed the drift baseline so the first observation cannot report a
+  // pseudo-change from a zero-filled lastSeen.
+  St.sticky[Id].lastSeen.storeRelaxed(Expected);
   S.published.storeRelease(1u);
   if (Slot != kEJitAsanNoSlot)
     St.slots[Slot].activeSites.fetchAddRelaxed(1);
@@ -119,22 +133,23 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 // hooks); report-only — a mismatch is recorded, the call always continues.
 //===----------------------------------------------------------------------===//
 
-/// Rotation gate, one call per instrumented function entry. Reads only this
-/// core's private cell (plain loads/stores, single writer) and the shared
-/// slot count: at most one function slot is active per core at any time.
-/// Returns 1 when the caller's slot holds the active window this call.
+/// Rotation gate, one call per instrumented function entry. At most one
+/// function slot is active per core at a time, and each activated call
+/// checks exactly one bound argument of that function. Returns the
+/// sub-window index to check (0..bound-1) or -1 when this core is not
+/// holding the window for the caller's slot.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   const uint32_t Core = EJitCoreId::current();
   if (Core >= EJIT_ASAN_MAX_CORES)
-    return 0; // Safely degraded: this core never checks.
+    return -1; // Safely degraded: this core never checks.
   EJitAsanCell &C = gEJitAsanState.cells[Core];
   const uint32_t Live = gEJitAsanState.slotsUsed.loadRelaxed();
   if (Live == 0)
-    return 0;
+    return -1;
   if (C.countdown == 0) {
     if (C.checks == 0 && C.cycles == 0 && C.slot == 0) {
       // Fresh core: arm slot 0's first window instead of skipping it.
-      C.countdown = EJIT_ASAN_ROTATION_WINDOW;
+      C.slot = 0;
     } else {
       uint32_t Next = C.slot + 1;
       if (Next >= Live) {
@@ -142,21 +157,34 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
         ++C.cycles;
       }
       C.slot = Next;
+    }
+    // Arm with the slot's current sub-window count, snapshotted for the
+    // whole window; a later registration waits for the next arming.
+    uint32_t Bound = gEJitAsanState.slots[C.slot].boundCount.loadRelaxed();
+    C.bound = Bound ? Bound : 1;
+    C.countdown = C.bound * EJIT_ASAN_ROTATION_WINDOW;
+    if (C.countdown == 0) { // bound x window overflowed: degrade
+      C.bound = 1;
       C.countdown = EJIT_ASAN_ROTATION_WINDOW;
     }
   }
   if (C.slot != Slot)
-    return 0;
+    return -1;
+  // Sub-window of this call: from the countdown BEFORE this call consumes
+  // its slot (calls 1..W are sub 0, W+1..2W are sub 1).
+  const int32_t Sub =
+      static_cast<int32_t>((C.bound * EJIT_ASAN_ROTATION_WINDOW - C.countdown) /
+                           EJIT_ASAN_ROTATION_WINDOW);
   --C.countdown;
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
-  return 1;
+  return Sub;
 }
 
-/// Mismatch hook, called from the stub's cold block with the site id, the
-/// actual bound-pointer argument of this call, and the value the stub saw
-/// there. The first mismatch freezes {value, argument} (the family member
-/// that diverged); every mismatch grows the saturating count.
+/// Stub cold-block hook (the name predates the drift extension). The
+/// site's kind dispatches the protocol: a folded site records a mismatch
+/// against the baked constant; a drift site records an observation against
+/// the last-seen baseline — a change is annotation evidence, never a fault.
 extern "C" void __ejit_asan_mismatch(uint32_t SiteId, const void *Arg,
                                      uint64_t ValueSeen) {
   if (SiteId >= EJIT_ASAN_MAX_SITES)
@@ -165,6 +193,32 @@ extern "C" void __ejit_asan_mismatch(uint32_t SiteId, const void *Arg,
   if (S.published.loadAcquire() == 0)
     return;
   EJitAsanSticky &R = gEJitAsanState.sticky[SiteId];
+  if (S.kind == kEJitAsanKindDrift) {
+    if (R.samples.loadRelaxed() != 0xFFFFFFFFu)
+      R.samples.fetchAddRelaxed(1);
+    uint64_t Cur = R.lastSeen.loadRelaxed();
+    if (Cur == ValueSeen)
+      return;
+    // Count one value transfer with a bounded CAS: under extreme
+    // multi-core flutter the retry gives up and under-counts instead of
+    // spinning (documented approximation).
+    for (unsigned T = 0; T < 4; ++T) {
+      if (R.lastSeen.compareExchange(Cur, ValueSeen)) {
+        if (R.driftChanges.loadRelaxed() != 0xFFFFFFFFu)
+          R.driftChanges.fetchAddRelaxed(1);
+        break;
+      }
+      if (Cur == ValueSeen)
+        break; // A concurrent observer already installed this value.
+    }
+    uint32_t Freeze = 0;
+    if (R.recorded.compareExchange(Freeze, 1u)) {
+      R.firstValue = ValueSeen;
+      R.firstArg = reinterpret_cast<uint64_t>(Arg);
+      R.recorded.storeRelease(2u);
+    }
+    return;
+  }
   if (R.count.loadRelaxed() < 0xFFFFu)
     R.count.fetchAddRelaxed(1);
   // Freeze protocol: CAS 0->1 elects the single freezing writer; only the
@@ -192,6 +246,54 @@ bool EJitAsan::sameRequest(const EJitCompileRequest &A,
   return true;
 }
 
+void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
+  // Boot-lifetime table, address-deduped across compiles.
+  unsigned Dropped = 0;
+  for (const auto &AF : Capture.annotatedFields) {
+    if (!AF.base || !AF.stride || !AF.instanceCount)
+      continue;
+    for (uint32_t Inst = 0; Inst < AF.instanceCount; ++Inst) {
+      const uintptr_t Address =
+          AF.base + Inst * AF.stride + AF.offset;
+      if (fullIndex_.count(Address))
+        continue;
+      if (fullSites_.size() >= MaxFullSites) {
+        ++Dropped;
+        continue;
+      }
+      EJitAsanFullSite FS;
+      FS.object = AF.object;
+      FS.period = AF.period;
+      FS.base = AF.base;
+      FS.address = Address;
+      FS.instance = Inst;
+      FS.instanceCount = AF.instanceCount;
+      FS.offset = AF.offset;
+      FS.width = AF.width;
+      FS.littleEndian = AF.littleEndian;
+      FS.initial = FS.lastSeen =
+          readWatch(Address, FS.width, FS.littleEndian);
+      fullIndex_.try_emplace(Address,
+                             static_cast<uint32_t>(fullSites_.size()));
+      fullSites_.push_back(std::move(FS));
+    }
+  }
+  // A folded watch owns these addresses for its version lifetime; sticky
+  // through retirement (documented blind spot).
+  for (const auto &W : Capture.watches)
+    for (uintptr_t A : W.addresses) {
+      auto It = fullIndex_.find(A);
+      if (It != fullIndex_.end())
+        fullSites_[It->second].folded = true;
+    }
+  if (Dropped) {
+    driftDropped_ += Dropped;
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: full-scope site budget full "
+              "(cap=%u dropped=%u)",
+              MaxFullSites, Dropped);
+  }
+}
+
 void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
                                    EJitAsanCapture Capture) {
   // Backfill the version generation on the emitted entry sites now that the
@@ -200,6 +302,9 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
   for (const auto &EF : Capture.entryFolds)
     if (EF.siteId != kEJitAsanNoSite)
       gEJitAsanState.sites[EF.siteId].gen = Req.generation;
+  // Full-scope tier: merged regardless of the version lifecycle.
+  mergeAnnotatedFields(Capture);
+  driftUncovered_ += Capture.driftUncovered;
   if (Capture.watches.empty() && Capture.entryFolds.empty() &&
       !Capture.uncovered && !Capture.dropped)
     return;
@@ -208,9 +313,9 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
     // Budget failures must be discoverable at compile time, not only in a
     // later dump: one line per dropped capture (rare anomaly, not scanning).
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: version budget full "
-              "(tracked=%zu cap=%u) fn=%u watches=%u uncovered=%u",
-              pending_.size() + live_.size(), MaxVersions,
-              stripReqTier(Req.funcIndex),
+              "(tracked=%llu cap=%u) fn=%u watches=%u uncovered=%u",
+              (unsigned long long)(pending_.size() + live_.size()),
+              MaxVersions, stripReqTier(Req.funcIndex),
               static_cast<unsigned>(Capture.watches.size()), Capture.uncovered);
     return;
   }
@@ -224,9 +329,9 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
     // Either the per-capture fold cap (EJitAsanCapture::MaxWatches)
     // or the global watch budget trimmed this capture.
     EJIT_DIAG("[EJIT-ASAN] capture TRIMMED: dropped=%u (global watch "
-              "budget trim=%u, retained=%u+%zu cap=%u) fn=%u",
+              "budget trim=%u, retained=%u+%llu cap=%u) fn=%u",
               Capture.dropped, Trimmed, retainedWatches_,
-              Capture.watches.size(), MaxWatches,
+              (unsigned long long)Capture.watches.size(), MaxWatches,
               stripReqTier(Req.funcIndex));
   }
   retainedWatches_ += Capture.watches.size();
@@ -327,7 +432,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
               "[EJIT-ASAN] MISMATCH tier=%u gen=%u "
               "dims=%u:%u@%u,%u:%u@%u,%u:%u@%u,%u:%u@%u "
               "period=%s fn=%s object=%s@0x%llx offset=0x%llx src=arg%u "
-              "residue=%u/%zu kind=%s expected=0x%llx first=0x%llx "
+              "residue=%u/%llu kind=%s expected=0x%llx first=0x%llx "
               "count=%u/%u rate=%u.%u%%",
               decodeReqTier(Q.funcIndex), Q.generation,
               Q.dims[0].dimType, Q.dims[0].instanceId, Q.versions[0],
@@ -335,7 +440,8 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
               Q.dims[2].dimType, Q.dims[2].instanceId, Q.versions[2],
               Q.dims[3].dimType, Q.dims[3].instanceId, Q.versions[3],
               W.period.c_str(), W.function.c_str(), W.object.c_str(), Base,
-              Offset, W.freeArg, R, W.addresses.size(), Kind,
+              Offset, W.freeArg, R, (unsigned long long)W.addresses.size(),
+              Kind,
               (unsigned long long)(Rec.changedRoot ? W.expectedRoot
                                                    : W.expected),
               (unsigned long long)Rec.value,
@@ -345,7 +451,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
               "[EJIT-ASAN] MISMATCH tier=%u gen=%u "
               "dims=%u:%u@%u,%u:%u@%u,%u:%u@%u,%u:%u@%u "
               "period=%s fn=%s object=%s@0x%llx offset=0x%llx src=const "
-              "residue=%u/%zu kind=%s expected=0x%llx first=0x%llx "
+              "residue=%u/%llu kind=%s expected=0x%llx first=0x%llx "
               "count=%u/%u rate=%u.%u%%",
               decodeReqTier(Q.funcIndex), Q.generation,
               Q.dims[0].dimType, Q.dims[0].instanceId, Q.versions[0],
@@ -353,7 +459,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
               Q.dims[2].dimType, Q.dims[2].instanceId, Q.versions[2],
               Q.dims[3].dimType, Q.dims[3].instanceId, Q.versions[3],
               W.period.c_str(), W.function.c_str(), W.object.c_str(), Base,
-              Offset, R, W.addresses.size(), Kind,
+              Offset, R, (unsigned long long)W.addresses.size(), Kind,
               (unsigned long long)(Rec.changedRoot ? W.expectedRoot
                                                    : W.expected),
               (unsigned long long)Rec.value,
@@ -361,20 +467,59 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
         if (Yield)
           Yield(YieldCtx, YieldDelayTicks);
       }
-  // Entry-instrumentation rows, read from the shared blob: sites whose
-  // sticky record ever froze a mismatch. object=bound@<arg> carries the
-  // actual bound-pointer argument of the first diverging call — the family
-  // member that broke the fold's consistency, which no worker-side probe
-  // can name. Entry rows have no residue (the stub reads the current
-  // pointer's field directly, nothing to enumerate) and no rate (counting
-  // every executed check would put an atomic in the hot path); `src=boundN`
-  // names the bound-pointer argument the field was reached through.
+  // Entry-instrumentation rows, read from the shared blob. object=bound@<arg>
+  // carries the actual bound-pointer argument of the first diverging call —
+  // the family member that broke the fold's consistency, which no
+  // worker-side probe can name. Entry rows have no residue (the stub reads
+  // the current pointer's field directly, nothing to enumerate) and no rate
+  // (counting every executed check would put an atomic in the hot path);
+  // `src=boundN` names the bound-pointer argument the field was reached
+  // through. Drift rows are evidence, not faults: a changed value means the
+  // annotation does not hold. A changed site prints its core row at INFO
+  // plus a forensic detail line at VERBOSE; a never-changed site prints at
+  // VERBOSE only (the stats line carries the aggregate).
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
     const EJitAsanSite &S = gEJitAsanState.sites[Si];
     if (S.published.loadAcquire() == 0)
       continue;
     const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
+    if (S.kind == kEJitAsanKindDrift) {
+      const unsigned Recorded = R.recorded.loadAcquire();
+      if (Recorded == 1)
+        continue; // Caught mid-freeze.
+      const unsigned Samples = R.samples.loadRelaxed();
+      const unsigned Changes = R.driftChanges.loadRelaxed();
+      if (Recorded == 0) {
+        // Never changed: VERBOSE only; no diverging member to name.
+        EJIT_DIAG_VERBOSE(
+            "[EJIT-ASAN] DRIFT period=%s fn=%s "
+            "offset=0x%llx src=bound%u kind=drift initial=0x%llx last=0x%llx "
+            "changes=%u samples=%u",
+            S.period, S.function, (unsigned long long)S.byteOffset,
+            S.argNo, (unsigned long long)S.expected,
+            (unsigned long long)R.lastSeen.loadRelaxed(), Changes, Samples);
+        if (Yield)
+          Yield(YieldCtx, YieldDelayTicks);
+        continue;
+      }
+      EJIT_DIAG_RAW(
+          "[EJIT-ASAN] DRIFT period=%s fn=%s object=bound@0x%llx "
+          "offset=0x%llx src=bound%u kind=drift initial=0x%llx last=0x%llx "
+          "changes=%u samples=%u",
+          S.period, S.function, (unsigned long long)R.firstArg,
+          (unsigned long long)S.byteOffset, S.argNo,
+          (unsigned long long)S.expected,
+          (unsigned long long)R.lastSeen.loadRelaxed(), Changes, Samples);
+      EJIT_DIAG_VERBOSE(
+          "[EJIT-ASAN] DRIFT-DETAIL fn=%s offset=0x%llx first=0x%llx "
+          "tier=%u gen=%u",
+          S.function, (unsigned long long)S.byteOffset,
+          (unsigned long long)R.firstValue, S.tier, S.gen);
+      if (Yield)
+        Yield(YieldCtx, YieldDelayTicks);
+      continue;
+    }
     if (R.recorded.loadAcquire() < 2)
       continue; // Never mismatched, or caught mid-freeze (== 1).
     unsigned Count = R.count.loadRelaxed();
@@ -388,6 +533,44 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
         (unsigned long long)R.firstArg, (unsigned long long)S.byteOffset,
         S.argNo, (unsigned long long)S.expected,
         (unsigned long long)R.firstValue, Count);
+    if (Yield)
+      Yield(YieldCtx, YieldDelayTicks);
+  }
+
+  // Full-scope drift rows: registered annotated fields the worker samples
+  // directly (src=metadata), one row per field instance. Same two-tier
+  // discipline as the stub rows; folded sites are skipped — the version
+  // watch rows report their addresses.
+  for (size_t Fi = 0; Fi < fullSites_.size(); ++Fi) {
+    const EJitAsanFullSite &FS = fullSites_[Fi];
+    if (FS.folded)
+      continue;
+    if (FS.changes) {
+      EJIT_DIAG_RAW(
+          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "instance=%u/%u src=metadata kind=drift initial=0x%llx "
+          "last=0x%llx changes=%u samples=%u",
+          FS.period.c_str(), FS.object.c_str(),
+          (unsigned long long)FS.base, (unsigned long long)FS.offset,
+          FS.instance, FS.instanceCount, (unsigned long long)FS.initial,
+          (unsigned long long)FS.lastSeen, FS.changes, FS.samples);
+      EJIT_DIAG_VERBOSE(
+          "[EJIT-ASAN] DRIFT-DETAIL object=%s@0x%llx offset=0x%llx "
+          "instance=%u/%u first=0x%llx",
+          FS.object.c_str(), (unsigned long long)FS.base,
+          (unsigned long long)FS.offset, FS.instance, FS.instanceCount,
+          (unsigned long long)FS.firstChanged);
+    } else {
+      // Never changed: full visibility at VERBOSE only.
+      EJIT_DIAG_VERBOSE(
+          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "instance=%u/%u src=metadata kind=drift initial=0x%llx "
+          "last=0x%llx changes=%u samples=%u",
+          FS.period.c_str(), FS.object.c_str(),
+          (unsigned long long)FS.base, (unsigned long long)FS.offset,
+          FS.instance, FS.instanceCount, (unsigned long long)FS.initial,
+          (unsigned long long)FS.lastSeen, FS.changes, FS.samples);
+    }
     if (Yield)
       Yield(YieldCtx, YieldDelayTicks);
   }
@@ -405,29 +588,60 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       checks_ ? (unsigned)((mismatchSamples_ * 1000) / checks_) : 0;
   if (GlobalRate > 1000)
     GlobalRate = 1000;
-  // Entry-instrumentation volume: per-core served checks (summed across the
-  // shared cells) and sites whose sticky record froze a mismatch.
-  uint64_t EntryChecks = 0, EntrySites = 0;
+  // Entry-instrumentation volume: per-core served checks (summed across
+  // the shared cells), sites whose sticky record froze (folded mismatches
+  // vs drift changes), and the drift observation volume.
+  uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
+           EntryDriftChecks = 0;
   for (const auto &Cell : gEJitAsanState.cells)
     EntryChecks += Cell.checks;
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
-  for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si)
-    if (gEJitAsanState.sites[Si].published.loadAcquire() &&
-        gEJitAsanState.sticky[Si].recorded.loadAcquire() >= 2)
-      ++EntrySites;
+  for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
+    if (!gEJitAsanState.sites[Si].published.loadAcquire())
+      continue;
+    const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
+    if (gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift) {
+      EntryDriftChecks += R.samples.loadRelaxed();
+      EntryDriftSites += R.recorded.loadAcquire() >= 2;
+    } else {
+      EntryFoldedSites += R.recorded.loadAcquire() >= 2;
+    }
+  }
+  // Full-scope tier aggregates: boot-lifetime sites, folded ones (skipped
+  // by the scan), sites with recorded drift, and total observations.
+  uint64_t FullscopeFolded = 0, FullscopeChanged = 0, FullscopeSamples = 0;
+  for (const auto &FS : fullSites_) {
+    if (FS.folded) {
+      ++FullscopeFolded;
+      continue;
+    }
+    FullscopeSamples += FS.samples;
+    FullscopeChanged += FS.changes != 0;
+  }
+  const bool FullSites = fullSites_.size() >= MaxFullSites;
   EJIT_DIAG_RAW(
-      "[EJIT-ASAN] versions=%zu staged=%zu watches=%u/%u%s "
+      "[EJIT-ASAN] versions=%llu staged=%llu watches=%u/%u%s "
       "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
       "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
-      "blocked_root=%llu retired=%llu entry_checks=%llu entry_sites=%llu",
-      live_.size(), pending_.size(), retainedWatches_, MaxWatches,
+      "blocked_root=%llu retired=%llu entry_checks=%llu "
+      "entry_folded_sites=%llu entry_drift_sites=%llu entry_drift_checks=%llu "
+      "fullscope_sites=%llu/%u%s fullscope_folded=%llu fullscope_changed=%llu "
+      "fullscope_samples=%llu drift_uncovered=%llu drift_dropped=%llu",
+      (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
+      retainedWatches_, MaxWatches,
       Full ? " FULL" : "",
       (unsigned long long)checkedActiveProbes_,
       (unsigned long long)activeProbes_, (unsigned long long)checks_,
       (unsigned long long)mismatchSamples_, GlobalRate / 10u, GlobalRate % 10u,
       Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
       (unsigned long long)blockedRoot_, (unsigned long long)retired_,
-      (unsigned long long)EntryChecks, (unsigned long long)EntrySites);
+      (unsigned long long)EntryChecks, (unsigned long long)EntryFoldedSites,
+      (unsigned long long)EntryDriftSites,
+      (unsigned long long)EntryDriftChecks,
+      (unsigned long long)fullSites_.size(), MaxFullSites,
+      FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,
+      (unsigned long long)FullscopeChanged, (unsigned long long)FullscopeSamples,
+      (unsigned long long)driftUncovered_, (unsigned long long)driftDropped_);
   if (Yield)
     Yield(YieldCtx, YieldDelayTicks);
 }
@@ -509,6 +723,33 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
         V.watch = 0;
     }
     advance();
+  }
+
+  // Full-scope drift watch, second cursor with its own step budget:
+  // boot-lifetime, no version lifecycle (resetting on retirement would
+  // destroy the long-run evidence).
+  for (unsigned N = 0; N < StepBudget && !fullSites_.empty(); ++N) {
+    Worked = true;
+    if (Yield && EJIT_ASAN_YIELD_EVERY &&
+        N % EJIT_ASAN_YIELD_EVERY == 0 && N != 0)
+      Yield(YieldCtx, YieldDelayTicks);
+    // Fresh reference each step: a yield lets the worker consume compiles
+    // whose merges append to (and may reallocate) fullSites_.
+    EJitAsanFullSite &FS = fullSites_[fullCursor_];
+    if (++fullCursor_ == fullSites_.size())
+      fullCursor_ = 0;
+    if (FS.folded)
+      continue; // The version watch owns this address.
+    const uint64_t V = readWatch(FS.address, FS.width, FS.littleEndian);
+    if (FS.samples != 0xFFFFFFFFu)
+      ++FS.samples;
+    if (V != FS.lastSeen) {
+      if (FS.changes == 0)
+        FS.firstChanged = V;
+      if (FS.changes != 0xFFFFFFFFu)
+        ++FS.changes;
+      FS.lastSeen = V;
+    }
   }
   // Work/rest rhythm: a finished slice always ends with one fixed rest. A
   // light slice's probe work is microseconds per step (far under the work
