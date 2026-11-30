@@ -434,34 +434,24 @@ void ejit_print_mayconst_ranking(void);
 /// only (EJIT_ERR_DISABLED otherwise).
 ejit_status_t ejit_asan_dump(void);
 
-/// Print a snapshot of the EJIT-ASAN entry-check rotation through the
-/// platform log: the claimed function-slot table, and one line per core
-/// that has ever served a check — its current slot (with function name),
-/// window progress, completed rotations, and checks served. Read-only,
-/// callable from any core at any time; cores that never served a check
-/// stay silent. Returns EJIT_ERR_DISABLED in builds without the feature.
+/// Print a snapshot of the EJIT-ASAN entry-scan scheduling through the
+/// platform log: the serving-switch state, the claimed function-slot table
+/// (one line per function with its aggregate scan count), and one line per
+/// core that has ever served a scan — its active slot (with function name),
+/// argument-rank rotation, skip progress, scan progress toward the handoff
+/// budget, completed sweeps, and scans served. Read-only, callable from any
+/// core at any time; cores that never served a scan stay silent. Returns
+/// EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_rotation_status(void);
 
-/// Suspend or resume the entry-check serving without recompiling: 0 makes
-/// the gate serve nothing for every already-compiled stub (each instrumented
-/// call keeps only the irreducible gate call; evidence counters freeze), 1
-/// resumes serving. Global for the boot, settable from any core at any
-/// time. Returns EJIT_ERR_DISABLED in builds without the feature.
-ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
-
-/// Designate the single function the entry checks serve (focus mode):
-/// only compiles of the designated function emit an entry stub — every
-/// other function's calls carry zero EJIT-ASAN cost. Within it, only the
-/// LOWEST-numbered bound_ptr argument is checked, capped at
-/// EJIT_ASAN_MAX_ENTRY_FIELDS field sites per compile (overruns drop with
-/// a log). Affects subsequent compiles; already-compiled versions keep
-/// their stubs (their sites are boot-sticky). A null or empty name clears
-/// the designation (nothing serves). Callable from any core at any time
-/// (concurrent changes are last-writer-wins; one boot-time designation
-/// is the intended use); a name of 64 bytes or longer returns
-/// EJIT_ERR_INVALID_PARAM. Returns
+/// Enable or disable the entry-check serving without recompiling. The
+/// switch is OFF by default (also after ejit_init_asan): 1 starts the
+/// scans, 0 makes the gate serve nothing for every already-compiled stub
+/// (each instrumented call keeps only the irreducible gate call; evidence
+/// counters freeze), and serving resumes where it stopped. One shared
+/// switch for every core, settable from any core at any time. Returns
 /// EJIT_ERR_DISABLED in builds without the feature.
-ejit_status_t ejit_asan_watch_function(const char *name);
+ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
 
 /// Print the currently-active time-window instances through the platform log:
 /// for each registered period, every active (period, cell) is listed. Works

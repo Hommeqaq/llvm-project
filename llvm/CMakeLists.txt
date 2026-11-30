@@ -969,13 +969,16 @@ set(EJIT_ASAN_MAX_WATCHES "81920" CACHE STRING
   "Verifier: global watch budget across all tracked versions (>= 1)")
 set(EJIT_ASAN_MAX_VERSIONS "1024" CACHE STRING
   "Verifier: max simultaneous tracked specializations, pending+live (>= 1)")
-# Entry-instrumentation rotation (EJitAsanState.h): one rotation cell per
-# core, one function slot active per core at a time; the emitted entry stub
-# checks the fold fields while its slot holds the window. Sites are monotonic
-# in v1 (retirement does not reclaim them); a full budget drops the newest
-# capture with a discoverable log.
-set(EJIT_ASAN_ROTATION_WINDOW "128" CACHE STRING
-  "ASAN entry check: calls per function window before rotating (>= 1)")
+# Entry-scan scheduling (EJitAsanState.h): one scheduling cell per core, one
+# function slot active per core at a time; a core skips
+# EJIT_ASAN_SCAN_INTERVAL calls between two scans of the active function and
+# hands the slot over after EJIT_ASAN_SCANS_PER_FUNCTION scans. Sites are
+# monotonic in v1 (retirement does not reclaim them); a full budget drops the
+# newest capture with a discoverable log.
+set(EJIT_ASAN_SCAN_INTERVAL "16" CACHE STRING
+  "ASAN entry scan: calls a core skips between two scans (>= 0, <= 65535; 0 = scan every call)")
+set(EJIT_ASAN_SCANS_PER_FUNCTION "128" CACHE STRING
+  "ASAN entry scan: scans a core serves a function before moving to the next (>= 1, <= 65535)")
 set(EJIT_ASAN_MAX_SLOTS "64" CACHE STRING
   "ASAN entry check: rotation function-slot table capacity (>= 1)")
 set(EJIT_ASAN_MAX_CORES "64" CACHE STRING
@@ -984,8 +987,6 @@ set(EJIT_ASAN_MAX_SITES "512" CACHE STRING
   "ASAN entry check: emitted-site budget, monotonic per boot (>= 1)")
 set(EJIT_ASAN_MAX_FULLSITES "4096" CACHE STRING
   "ASAN full-scope drift watch: registered field-instance budget, merged per boot, dedup by address (>= 1)")
-set(EJIT_ASAN_MAX_ENTRY_FIELDS "64" CACHE STRING
-  "ASAN entry check: focus-mode field-site cap per designated function compile (>= 1)")
 if(EJIT_ASAN)
   if(NOT EJIT_DIAG_ENABLE)
     message(FATAL_ERROR
@@ -996,29 +997,31 @@ if(EJIT_ASAN)
   ejit_require_numeric(EJIT_ASAN_YIELD_EVERY)
   ejit_require_numeric(EJIT_ASAN_MAX_WATCHES)
   ejit_require_numeric(EJIT_ASAN_MAX_VERSIONS)
-  ejit_require_numeric(EJIT_ASAN_ROTATION_WINDOW)
+  ejit_require_numeric(EJIT_ASAN_SCAN_INTERVAL)
+  ejit_require_numeric(EJIT_ASAN_SCANS_PER_FUNCTION)
   ejit_require_numeric(EJIT_ASAN_MAX_SLOTS)
   ejit_require_numeric(EJIT_ASAN_MAX_CORES)
   ejit_require_numeric(EJIT_ASAN_MAX_SITES)
   ejit_require_numeric(EJIT_ASAN_MAX_FULLSITES)
-  ejit_require_numeric(EJIT_ASAN_MAX_ENTRY_FIELDS)
   if(EJIT_ASAN_IDLE_TICKS LESS 1 OR
      EJIT_ASAN_STEP_BUDGET LESS 1 OR
      EJIT_ASAN_YIELD_EVERY LESS 0 OR
      EJIT_ASAN_MAX_WATCHES LESS 1 OR
      EJIT_ASAN_MAX_VERSIONS LESS 1 OR
-     EJIT_ASAN_ROTATION_WINDOW LESS 1 OR
+     EJIT_ASAN_SCAN_INTERVAL LESS 0 OR
+     EJIT_ASAN_SCAN_INTERVAL GREATER 65535 OR
+     EJIT_ASAN_SCANS_PER_FUNCTION LESS 1 OR
+     EJIT_ASAN_SCANS_PER_FUNCTION GREATER 65535 OR
      EJIT_ASAN_MAX_SLOTS LESS 1 OR
      EJIT_ASAN_MAX_CORES LESS 1 OR
      EJIT_ASAN_MAX_CORES GREATER 256 OR
      EJIT_ASAN_MAX_SITES LESS 1 OR
-     EJIT_ASAN_MAX_FULLSITES LESS 1 OR
-     EJIT_ASAN_MAX_ENTRY_FIELDS LESS 1)
+     EJIT_ASAN_MAX_FULLSITES LESS 1)
     message(FATAL_ERROR
       "EJIT_ASAN_IDLE_TICKS/STEP_BUDGET/MAX_WATCHES/MAX_VERSIONS/"
-      "ROTATION_WINDOW/MAX_SLOTS/MAX_SITES/MAX_FULLSITES/"
-      "MAX_ENTRY_FIELDS must be >= 1, "
-      "EJIT_ASAN_YIELD_EVERY >= 0, and EJIT_ASAN_MAX_CORES in [1, 256]")
+      "SCANS_PER_FUNCTION/MAX_SLOTS/MAX_SITES/MAX_FULLSITES must be >= 1, "
+      "EJIT_ASAN_YIELD_EVERY >= 0, EJIT_ASAN_SCAN_INTERVAL in [0, 65535], "
+      "and EJIT_ASAN_MAX_CORES in [1, 256]")
   endif()
   add_definitions(-DEJIT_ASAN)
 endif()

@@ -397,10 +397,14 @@ void resetAsanBlob() {
   // The shared blob is loader-zero-filled in production; reset it the same
   // way here so tests are order-independent. The state is fixed-width
   // scalars and atomics only, so the byte-zeroing is the loader's own.
+  // The reset IS the product default: entry checks stay OFF until a test
+  // enables them.
   std::memset(static_cast<void *>(&gEJitAsanState), 0,
               sizeof(gEJitAsanState));
-  // Focus mode needs a designation; every fixture compiles "probe".
-  ejitAsanSetWatchFunction("probe");
+}
+
+void enableAsanEntryChecks() {
+  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
 }
 
 // LLJIT (the end-to-end test) needs the native target registered once per
@@ -424,32 +428,78 @@ unsigned countCallsTo(const Module &M, StringRef Callee) {
 }
 } // namespace
 
-TEST(EJitAsan, GateRotatesPerCoreWindow) {
+TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
+  // The explicit early scans and the handoff arithmetic assume a budget of
+  // at least three scans.
+  if (EJIT_ASAN_SCANS_PER_FUNCTION < 3)
+    GTEST_SKIP() << "test assumes EJIT_ASAN_SCANS_PER_FUNCTION >= 3";
   resetAsanBlob();
   const uint32_t SlotA = ejitAsanClaimSlot("fn_a");
+  const uint32_t SlotDead = ejitAsanClaimSlot("fn_dead");
   const uint32_t SlotB = ejitAsanClaimSlot("fn_b");
   ASSERT_EQ(SlotA, 0u);
-  ASSERT_EQ(SlotB, 1u);
+  ASSERT_EQ(SlotDead, 1u);
+  ASSERT_EQ(SlotB, 2u);
   ejitAsanSetSlotBound(SlotA, 2);
+  ejitAsanSetSlotBound(SlotB, 1);
+  enableAsanEntryChecks();
 
   EJitCoreId::setCurrentForTest(0);
-  // Fresh core arms slot 0: each activated call checks ONE bound argument,
-  // so the window spans bound x W calls.
-  const unsigned W = EJIT_ASAN_ROTATION_WINDOW;
-  for (unsigned I = 0; I < W; ++I)
-    EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
-  for (unsigned I = 0; I < W; ++I)
-    EXPECT_EQ(__ejit_asan_gate(SlotA), 1);
-  // Window exhausted: the next call advances to slot 1, so slot A is dormant
-  // and slot B (no registered stubs: one sub-window) is served.
+  // A dead slot (claimed, never registered) never arms.
+  EXPECT_EQ(__ejit_asan_gate(SlotDead), -1);
+  // Idle core: the first call ARMS the caller's live slot and scans at
+  // once — rank 0 of A. Every scan serves one argument; between two scans
+  // the core skips EJIT_ASAN_SCAN_INTERVAL calls.
+  const unsigned I = EJIT_ASAN_SCAN_INTERVAL;
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  for (unsigned K = 0; K < I; ++K)
+    EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 1);
+  for (unsigned K = 0; K < I; ++K)
+    EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  EXPECT_EQ(gEJitAsanState.slots[SlotA].scans.loadRelaxed(), 3u);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 3u);
+
+  // Complete A's budget; the ranks keep alternating on every scan. The
+  // dead slot sits between A and B in the table.
+  for (unsigned S = 3; S < EJIT_ASAN_SCANS_PER_FUNCTION; ++S) {
+    for (unsigned K = 0; K < I; ++K)
+      EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
+    EXPECT_EQ(__ejit_asan_gate(SlotA), static_cast<int32_t>(S & 1u));
+  }
+  // Budget done: the handoff SKIPS the dead slot and lands on B; A is
+  // dormant and B's first call scans immediately.
   EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
   EXPECT_EQ(__ejit_asan_gate(SlotB), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 2 * W + 1u);
+  EXPECT_EQ(gEJitAsanState.cells[0].slot, SlotB);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks,
+            EJIT_ASAN_SCANS_PER_FUNCTION + 1u);
+  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 0u);
 
-  // Rotation state is per core: core 1 is unaffected by core 0's rotation.
-  EJitCoreId::setCurrentForTest(1);
-  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  // B's budget: single-argument ranks stay 0; its handoff wraps the table
+  // (no later live slot) and re-arms A — one sweep completed.
+  for (unsigned S = 1; S < EJIT_ASAN_SCANS_PER_FUNCTION; ++S) {
+    for (unsigned K = 0; K < I; ++K)
+      EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+    EXPECT_EQ(__ejit_asan_gate(SlotB), 0);
+  }
   EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 1u);
+
+  // The schedule is per core: core 1 is independent — its first call arms
+  // its own caller's slot with a fresh skip countdown.
+  EJitCoreId::setCurrentForTest(1);
+  EXPECT_EQ(__ejit_asan_gate(SlotB), 0);
+  EXPECT_EQ(gEJitAsanState.cells[1].scans, 1u);
+  // The per-slot aggregate counts every core's scans of the function:
+  // A served its full budget plus the re-arming scan, B the same plus core
+  // 1's scan.
+  EXPECT_EQ(gEJitAsanState.slots[SlotA].scans.loadRelaxed(),
+            EJIT_ASAN_SCANS_PER_FUNCTION + 1u);
+  EXPECT_EQ(gEJitAsanState.slots[SlotB].scans.loadRelaxed(),
+            EJIT_ASAN_SCANS_PER_FUNCTION + 1u);
 
   // Cores beyond the cell capacity are safely degraded: never active.
   EJitCoreId::setCurrentForTest(EJIT_ASAN_MAX_CORES);
@@ -457,43 +507,82 @@ TEST(EJitAsan, GateRotatesPerCoreWindow) {
   EJitCoreId::resetForTest();
 }
 
-TEST(EJitAsan, GateBoundsSubWindowsByArmedSnapshot) {
+TEST(EJitAsan, GateBoundsRankRotationByArmedSnapshot) {
+  // The one-scan-short loop and the single-handoff assertions assume a
+  // budget of at least three scans.
+  if (EJIT_ASAN_SCANS_PER_FUNCTION < 3)
+    GTEST_SKIP() << "test assumes EJIT_ASAN_SCANS_PER_FUNCTION >= 3";
   resetAsanBlob();
   const uint32_t Slot = ejitAsanClaimSlot("fn");
-  EJitCoreId::setCurrentForTest(0);
-  const unsigned W = EJIT_ASAN_ROTATION_WINDOW;
-  // No registered stubs: degrade to a single sub-window.
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  // A registration mid-window does not re-arm: the snapshot keeps serving
-  // sub 0 for the rest of the window.
-  ejitAsanSetSlotBound(Slot, 2);
-  for (unsigned I = 1; I < W; ++I)
-    EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  // The new count applies from the next arming: W calls of sub 0, then W
-  // calls of sub 1.
-  for (unsigned I = 0; I < W; ++I)
-    EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  for (unsigned I = 0; I < W; ++I)
-    EXPECT_EQ(__ejit_asan_gate(Slot), 1);
-  // Monotonic maximum: a smaller count never shrinks the window.
   ejitAsanSetSlotBound(Slot, 1);
+  enableAsanEntryChecks();
+  EJitCoreId::setCurrentForTest(0);
+  const unsigned I = EJIT_ASAN_SCAN_INTERVAL;
+  // The arming snapshots the argument count: with one registered argument
+  // every scan serves rank 0.
   EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  // A raise mid-service does not re-arm: the snapshot keeps every scan on
+  // rank 0 until the budget completes. Drive to one scan short of the
+  // budget.
+  ejitAsanSetSlotBound(Slot, 2);
+  for (unsigned S = 1; S + 1 < EJIT_ASAN_SCANS_PER_FUNCTION; ++S) {
+    for (unsigned K = 0; K < I; ++K)
+      EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+    EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  }
+  EXPECT_EQ(gEJitAsanState.cells[0].bound, 1u);
+  // The budget's LAST scan still serves the snapshot's rank 0 and hands the
+  // slot over: the only live slot re-arms itself with the raised count —
+  // one sweep — and the ranks now alternate.
+  for (unsigned K = 0; K < I; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
+  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 1u);
+  for (unsigned K = 0; K < I; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 1);
+  // Monotonic maximum: a smaller count never shrinks the snapshot.
+  ejitAsanSetSlotBound(Slot, 1);
   EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
   EJitCoreId::resetForTest();
 }
 
-TEST(EJitAsan, ServingSwitchSuspendsEveryGate) {
+TEST(EJitAsan, EntryChecksDefaultOffUntilEnabled) {
+  // The frozen-skip-countdown subject exists only with a nonzero interval.
+  if (EJIT_ASAN_SCAN_INTERVAL == 0)
+    GTEST_SKIP() << "test assumes EJIT_ASAN_SCAN_INTERVAL >= 1";
   resetAsanBlob();
   const uint32_t Slot = ejitAsanClaimSlot("probe");
+  ejitAsanSetSlotBound(Slot, 1);
   EJitCoreId::setCurrentForTest(0);
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  // Suspended: every slot serves nothing, the window state freezes.
-  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
-  for (unsigned I = 0; I < 3; ++I)
+  // The loader-zero default is OFF: a live slot serves nothing and the
+  // core never arms.
+  for (unsigned K = 0; K < 3; ++K)
     EXPECT_EQ(__ejit_asan_gate(Slot), -1);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
-  // Resumed: the window continues where it stopped.
+  EXPECT_EQ(gEJitAsanState.cells[0].bound, 0u);
+  EXPECT_EQ(gEJitAsanState.entryChecksEnabled.loadRelaxed(), 0u);
+  // Enable: the next call arms and scans.
   EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
+  EXPECT_EQ(gEJitAsanState.slots[Slot].scans.loadRelaxed(), 1u);
+  // Disable: every gate serves nothing and all counters freeze — the skip
+  // countdown included.
+  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
+  const uint32_t Countdown = gEJitAsanState.cells[0].countdown;
+  EXPECT_NE(Countdown, 0u);
+  for (unsigned K = 0; K < 3; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(gEJitAsanState.cells[0].countdown, Countdown);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
+  EXPECT_EQ(gEJitAsanState.slots[Slot].scans.loadRelaxed(), 1u);
+  // Re-enable: the skip cadence resumes exactly where it froze.
+  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
+  for (unsigned K = 0; K < Countdown; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
   EXPECT_EQ(__ejit_asan_gate(Slot), 0);
   EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
   EJitCoreId::resetForTest();
@@ -713,12 +802,13 @@ TEST(EJitAsan, UnrolledLoopBoundFoldsGetEntryStubs) {
   EXPECT_EQ(Offsets, (std::set<uint64_t>{0, 1, 2, 3}));
   EXPECT_EQ(Expecteds, (std::set<uint64_t>{7, 9, 11, 13}));
   EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(), 4u);
-  // All four folds share one bound argument: one sub-window.
+  // All four folds share one bound argument: one scan case.
   EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
 }
 
 TEST(EJitAsan, EntryStubEndToEndRecordsDivergentBuffer) {
   resetAsanBlob();
+  enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   auto C = std::make_unique<LLVMContext>();
   auto M = makeBoundFoldModule(*C);
@@ -772,10 +862,13 @@ TEST(EJitAsan, EntryStubEndToEndRecordsDivergentBuffer) {
   EXPECT_EQ(R.firstArg, reinterpret_cast<uint64_t>(Bad));
   EXPECT_EQ(R.count.loadRelaxed(), 1u);
   // Report-only: the call returned the BAKED constant, not the buffer value.
-  // A consistent family member on the next call records nothing new.
-  EXPECT_EQ(Probe(1, Good), static_cast<int32_t>(kBoundExpected));
+  // Skip cadence: the next EJIT_ASAN_SCAN_INTERVAL calls are skipped, and a
+  // consistent family member on the next scan records nothing new.
+  for (unsigned K = 0; K <= EJIT_ASAN_SCAN_INTERVAL; ++K)
+    EXPECT_EQ(Probe(1, Good), static_cast<int32_t>(kBoundExpected));
   EXPECT_EQ(R.count.loadRelaxed(), 1u);
   EXPECT_EQ(R.firstArg, reinterpret_cast<uint64_t>(Bad));
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
   EJitCoreId::resetForTest();
 }
 
@@ -788,7 +881,9 @@ TEST(EJitAsan, DumpReportsEntryRowsAndStats) {
                                             /*width=*/32, /*align=*/4,
                                             kBoundFieldOffset, kBoundExpected);
   ASSERT_NE(Site, kEJitAsanNoSite);
+  ejitAsanSetSlotBound(Slot, 1);
   EJitCoreId::setCurrentForTest(0);
+  enableAsanEntryChecks();
   EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Serve one check on this core.
   EJitCoreId::resetForTest();
   uint32_t Buffer = 0xdeadbeefu;
@@ -1281,12 +1376,12 @@ TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
   EXPECT_EQ(PlainVals, 1u);
 }
 
-TEST(EJitAsan, EntryFocusServesTheLowestBoundArgument) {
-  // Focus mode at the IR level: a function with TWO bound_ptr arguments
-  // captures both, but the stub serves only the LOWEST argument — one
-  // gate, one switch case, one hook site; the other argument's fold is
-  // dropped with a narrowing log. No call ever pays for more than one
-  // argument.
+TEST(EJitAsan, EmitsPerArgumentScanCases) {
+  // A function with TWO bound_ptr arguments gets one stub whose switch
+  // carries one case PER argument: one gate call per entry, and the gate's
+  // returned rank selects which argument this scan checks (all of its
+  // fields). The rank rotation lives in the gate; a call never pays for
+  // more than one argument.
   resetAsanBlob();
   auto C = std::make_unique<LLVMContext>();
   SMDiagnostic Err;
@@ -1333,143 +1428,68 @@ TEST(EJitAsan, EntryFocusServesTheLowestBoundArgument) {
   ejit_set_log_level(Level);
 
   ASSERT_FALSE(verifyModule(*M, &errs()));
-  // Both arguments' folds are captured; only the lowest is served.
+  // Both arguments' folds are captured AND published — no narrowing.
   ASSERT_EQ(Capture.entryFolds.size(), 2u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
-  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 1u);
-  EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
-  EXPECT_NE(Log.find("entry focus narrowed fn=probe served_arg=1 "
-                     "dropped_args=1"),
-            std::string::npos);
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 2u);
+  EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 2u);
+  EXPECT_EQ(Log.find("narrowed"), std::string::npos);
 
   SwitchInst *Rot = nullptr;
   for (Instruction &I : instructions(M->getFunction("probe")))
     if (auto *Sw = dyn_cast<SwitchInst>(&I))
       Rot = Sw;
   ASSERT_NE(Rot, nullptr);
-  ASSERT_EQ(Rot->getNumCases(), 1u);
+  ASSERT_EQ(Rot->getNumCases(), 2u);
   Function *F = M->getFunction("probe");
-  // The single case's check chain (everything reachable before the switch
-  // default) touches exactly the lowest bound argument, with its one hook.
   BasicBlock *Cont = Rot->getDefaultDest();
-  auto Case = Rot->findCaseValue(
-      ConstantInt::get(Type::getInt32Ty(M->getContext()), 0));
-  ASSERT_NE(Case, Rot->case_default());
-  std::set<const Argument *> Touched;
-  std::set<BasicBlock *> Seen;
-  SmallVector<BasicBlock *, 8> Work{Case->getCaseSuccessor()};
-  unsigned Hooks = 0;
-  while (!Work.empty()) {
-    BasicBlock *Cur = Work.pop_back_val();
-    if (!Seen.insert(Cur).second || Cur == Cont)
-      continue;
-    for (Instruction &I : *Cur) {
-      if (auto *Call = dyn_cast<CallInst>(&I))
-        if (Call->getCalledFunction() &&
-            Call->getCalledFunction()->getName() == "__ejit_asan_mismatch")
-          ++Hooks;
-      for (Value *Op : I.operands())
-        if (auto *A = dyn_cast<Argument>(Op->stripPointerCasts()))
-          if (A->getParent() == F)
-            Touched.insert(A);
+  // Each case's check chain (everything reachable before the switch
+  // default) touches exactly its own bound argument, with its one hook.
+  auto CaseArgs = [&](unsigned Rank) {
+    std::set<const Argument *> Touched;
+    std::set<BasicBlock *> Seen;
+    SmallVector<BasicBlock *, 8> Work;
+    unsigned Hooks = 0;
+    auto Case = Rot->findCaseValue(
+        ConstantInt::get(Type::getInt32Ty(M->getContext()), Rank));
+    EXPECT_NE(Case, Rot->case_default());
+    Work.push_back(Case->getCaseSuccessor());
+    while (!Work.empty()) {
+      BasicBlock *Cur = Work.pop_back_val();
+      if (!Seen.insert(Cur).second || Cur == Cont)
+        continue;
+      for (Instruction &I : *Cur) {
+        if (auto *Call = dyn_cast<CallInst>(&I))
+          if (Call->getCalledFunction() &&
+              Call->getCalledFunction()->getName() == "__ejit_asan_mismatch")
+            ++Hooks;
+        for (Value *Op : I.operands())
+          if (auto *A = dyn_cast<Argument>(Op->stripPointerCasts()))
+            if (A->getParent() == F)
+              Touched.insert(A);
+      }
+      Instruction *T = Cur->getTerminator();
+      for (unsigned S = 0; S < T->getNumSuccessors(); ++S)
+        Work.push_back(T->getSuccessor(S));
     }
-    Instruction *T = Cur->getTerminator();
-    for (unsigned S = 0; S < T->getNumSuccessors(); ++S)
-      Work.push_back(T->getSuccessor(S));
-  }
-  EXPECT_EQ(Hooks, 1u);
-  ASSERT_EQ(Touched.size(), 1u);
-  EXPECT_EQ((*Touched.begin())->getArgNo(), 1u);
-}
-
-TEST(EJitAsan, EntryFocusGatesByDesignatedName) {
-  // Only the designated function's compiles emit a stub. With no
-  // designation the capture stays worker-probe-only and every call
-  // carries zero entry-check cost; designating by name brings the stub
-  // back on the next compile. The public API rejects overlong names and
-  // clears on null/empty.
-  resetAsanBlob();
-  EXPECT_EQ(ejit_asan_watch_function(""), EJIT_OK);
-  EXPECT_EQ(ejit_asan_watch_function(nullptr), EJIT_OK);
-  std::string Long(kEJitAsanWatchNameCap, 'x');
-  EXPECT_EQ(ejit_asan_watch_function(Long.c_str()), EJIT_ERR_INVALID_PARAM);
-  auto MakeCtx = [&](SpecializationContext &Ctx, EJitAsanCapture &Cap) {
-    Ctx.fnName = "probe";
-    Ctx.dimensions.push_back({"cell", 1});
-    static uint32_t Buf[2] = {0xAABBCCDDu, 0};
-    Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Buf),
-                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-    Ctx.asanEntryChecks = true;
-    Ctx.asanCapture = &Cap;
+    EXPECT_EQ(Hooks, 1u);
+    return Touched;
   };
-  PeriodArrayRegistry Registry;
-  {
-    auto C = std::make_unique<LLVMContext>();
-    SMDiagnostic Err;
-    auto M = parseAssemblyString(R"(
-      declare void @observe(i32)
-      define i32 @probe(i8 %cell, ptr %a) !ejit.metadata !0 {
-      entry:
-        %pa = getelementptr inbounds i8, ptr %a, i64 0
-        %va = load i32, ptr %pa, !ejit.period_const !7
-        ret i32 %va
-      }
-      !0 = !{!1, !2, !3}
-      !1 = !{!"ejit_entry"}
-      !2 = !{!"ejit_dim", !"cell", i32 0}
-      !3 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !4}
-      !4 = !{i64 0, i64 4}
-      !7 = !{}
-    )",
-                                 Err, *C);
-    ASSERT_TRUE(M);
-    SpecializationContext Ctx;
-    EJitAsanCapture Cap;
-    MakeCtx(Ctx, Cap);
-    EJitOptimizer(Registry).runPipeline(*M, Ctx);
-    ASSERT_FALSE(verifyModule(*M, &errs()));
-    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 0u);
-    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 0u);
-    EXPECT_EQ(gEJitAsanState.slotsUsed.loadRelaxed(), 0u);
-  }
-  {
-    EXPECT_EQ(ejit_asan_watch_function("probe"), EJIT_OK);
-    auto C = std::make_unique<LLVMContext>();
-    SMDiagnostic Err;
-    auto M = parseAssemblyString(R"(
-      declare void @observe(i32)
-      define i32 @probe(i8 %cell, ptr %a) !ejit.metadata !0 {
-      entry:
-        %pa = getelementptr inbounds i8, ptr %a, i64 0
-        %va = load i32, ptr %pa, !ejit.period_const !7
-        ret i32 %va
-      }
-      !0 = !{!1, !2, !3}
-      !1 = !{!"ejit_entry"}
-      !2 = !{!"ejit_dim", !"cell", i32 0}
-      !3 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !4}
-      !4 = !{i64 0, i64 4}
-      !7 = !{}
-    )",
-                                 Err, *C);
-    ASSERT_TRUE(M);
-    SpecializationContext Ctx;
-    EJitAsanCapture Cap;
-    MakeCtx(Ctx, Cap);
-    EJitOptimizer(Registry).runPipeline(*M, Ctx);
-    ASSERT_FALSE(verifyModule(*M, &errs()));
-    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
-    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 1u);
-  }
+  auto Args0 = CaseArgs(0);
+  ASSERT_EQ(Args0.size(), 1u);
+  EXPECT_EQ((*Args0.begin())->getArgNo(), 1u);
+  auto Args1 = CaseArgs(1);
+  ASSERT_EQ(Args1.size(), 1u);
+  EXPECT_EQ((*Args1.begin())->getArgNo(), 2u);
 }
 
-TEST(EJitAsan, EntryFocusCapsTheServedFields) {
-  // The served argument's published sites cap at
-  // EJIT_ASAN_MAX_ENTRY_FIELDS; the overrun drops the newest folds with a
-  // log, mirroring the site-budget discipline.
+TEST(EJitAsan, EmitsAllFieldsUncapped) {
+  // A scan checks the WHOLE served argument: every fold of the argument
+  // publishes a site, with no per-compile field cap. The only bound is
+  // the boot-wide site budget.
   resetAsanBlob();
-  const unsigned Fields = EJIT_ASAN_MAX_ENTRY_FIELDS + 1;
-  static uint8_t Buf[(EJIT_ASAN_MAX_ENTRY_FIELDS + 1) * 4];
+  const unsigned Fields = 80;
+  static uint8_t Buf[80 * 4];
   std::string Body, Chain;
   for (unsigned I = 0; I < Fields; ++I) {
     Body += "  %p" + std::to_string(I) +
@@ -1511,24 +1531,26 @@ TEST(EJitAsan, EntryFocusCapsTheServedFields) {
   const std::string Log = testing::internal::GetCapturedStdout();
 
   ASSERT_FALSE(verifyModule(*M, &errs()));
-  // Every field folded and was captured; only the cap got published.
+  // Every field folded, was captured, and published — nothing dropped.
   ASSERT_EQ(Capture.entryFolds.size(), Fields);
-  // The dropped fold carries no site id (the merge backfill relies on it).
-  EXPECT_EQ(Capture.entryFolds.back().siteId, kEJitAsanNoSite);
+  EXPECT_NE(Capture.entryFolds.back().siteId, kEJitAsanNoSite);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
-  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), EJIT_ASAN_MAX_ENTRY_FIELDS);
-  EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(),
-            EJIT_ASAN_MAX_ENTRY_FIELDS);
-  EXPECT_NE(Log.find("field cap full"), std::string::npos);
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), Fields);
+  EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(), Fields);
+  EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
+  EXPECT_EQ(Log.find("field cap"), std::string::npos);
 }
 
 TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
-  // The drift half of the stub, end to end: the observation call reports
-  // the field value seen through the CURRENT bound argument on every
-  // activated call, and the hook judges it against the baseline. The
-  // unfolded load still feeds the body, so the call returns the REAL
-  // value — unlike a folded mismatch, nothing is masked.
+  // The drift half of the stub, end to end: a scan's observation call
+  // reports the field value seen through the CURRENT bound argument, and
+  // the hook judges it against the baseline. Scans fire on the
+  // skip-N-scan-1 cadence, so the test drives one full interval per
+  // expected observation. The unfolded load still feeds the body, so the
+  // call returns the REAL value — unlike a folded mismatch, nothing is
+  // masked.
   resetAsanBlob();
+  enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   auto C = std::make_unique<LLVMContext>();
   SMDiagnostic Err;
@@ -1600,7 +1622,7 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   EXPECT_NE(Pristine.find("kind=drift"), std::string::npos);
   EXPECT_NE(Pristine.find("changes=0 samples=0"), std::string::npos);
 
-  // Divergent member observed on the first activated call.
+  // Divergent member observed on the first scan (the arming call).
   EXPECT_EQ(Probe(1, Bad), 0x55aa55aa);
   const EJitAsanSticky &R = gEJitAsanState.sticky[Site];
   EXPECT_EQ(R.recorded.loadRelaxed(), 2u);
@@ -1609,12 +1631,16 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 1u);
   EXPECT_EQ(R.samples.loadRelaxed(), 1u);
   EXPECT_EQ(R.lastSeen.loadRelaxed(), 0x55aa55aau);
-  // Same value again: a sample, no new change.
-  EXPECT_EQ(Probe(1, Bad), 0x55aa55aa);
+  // Same value again on the NEXT scan: a sample, no new change. One full
+  // skip interval must pass first.
+  const unsigned PerScan = EJIT_ASAN_SCAN_INTERVAL + 1;
+  for (unsigned K = 0; K < PerScan; ++K)
+    EXPECT_EQ(Probe(1, Bad), 0x55aa55aa);
   EXPECT_EQ(R.samples.loadRelaxed(), 2u);
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 1u);
-  // Back to the baseline member: a second transfer.
-  EXPECT_EQ(Probe(1, Good), 0x11223344);
+  // Back to the baseline member on the scan after: a second transfer.
+  for (unsigned K = 0; K < PerScan; ++K)
+    EXPECT_EQ(Probe(1, Good), 0x11223344);
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 2u);
   EXPECT_EQ(R.lastSeen.loadRelaxed(), 0x11223344u);
 
@@ -1760,13 +1786,17 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   EXPECT_NE(Verbose.find("first=0x9"), std::string::npos);
 }
 
-TEST(EJitAsan, RotationStatusPrintsPerCoreState) {
+TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
   resetAsanBlob();
   const uint32_t Slot = ejitAsanClaimSlot("probe");
   ejitAsanSetSlotBound(Slot, 2);
   EJitCoreId::setCurrentForTest(0);
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  enableAsanEntryChecks();
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Arm + first scan: rank 0.
+  // Walk one call short of the next scan: the skip countdown is visible.
+  for (unsigned K = 0; K + 1 < EJIT_ASAN_SCAN_INTERVAL; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  const EJitAsanCell &C0 = gEJitAsanState.cells[0];
   EJitCoreId::resetForTest();
 
   auto Level = ejit_get_log_level();
@@ -1778,21 +1808,36 @@ TEST(EJitAsan, RotationStatusPrintsPerCoreState) {
 
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slots=1/"), std::string::npos);
   EXPECT_NE(Out.find("drift_sites=0"), std::string::npos);
+  EXPECT_NE(Out.find("entry_checks=on"), std::string::npos);
+  // The per-function scan status prints at INFO: one line per claimed
+  // function with its aggregate scan count.
+  EXPECT_NE(Out.find("[EJIT-ASAN] rotation slot=0(probe) bound=2 sites=0 "
+                    "scans=" + std::to_string(C0.scans)),
+            std::string::npos);
+  // The per-core line: skip progress, scan progress, sweep and volume.
   EXPECT_NE(Out.find("rotation core=0"), std::string::npos);
   EXPECT_NE(Out.find("slot=0(probe)"), std::string::npos);
-  EXPECT_NE(Out.find("sub=0"), std::string::npos);
-  EXPECT_NE(Out.find("bound=2"), std::string::npos);
-  EXPECT_NE(Out.find("window="), std::string::npos);
-  EXPECT_NE(Out.find("checks=2"), std::string::npos);
-  // Per-slot lines are audit depth: absent at INFO.
-  EXPECT_EQ(Out.find("rotation slot="), std::string::npos);
+  EXPECT_NE(Out.find("rank_next=1"), std::string::npos);
+  EXPECT_NE(Out.find("skip=" + std::to_string(C0.countdown) + "/" +
+                     std::to_string(EJIT_ASAN_SCAN_INTERVAL)),
+            std::string::npos);
+  EXPECT_NE(Out.find("scans=" + std::to_string(C0.scans) + "/" +
+                     std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION)),
+            std::string::npos);
+  EXPECT_NE(Out.find("sweeps=0"), std::string::npos);
+  EXPECT_NE(Out.find("checks=1"), std::string::npos);
 
-  ejit_set_log_level(EJIT_LOG_VERBOSE);
+  // The serving switch is shared state: disabled, the header flips while
+  // the frozen schedule stays visible.
+  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
+  ejit_set_log_level(EJIT_LOG_INFO);
   testing::internal::CaptureStdout();
   EXPECT_EQ(ejit_asan_rotation_status(), EJIT_OK);
-  const std::string Verbose = testing::internal::GetCapturedStdout();
+  const std::string Off = testing::internal::GetCapturedStdout();
   ejit_set_log_level(Level);
-  EXPECT_NE(Verbose.find("[EJIT-ASAN] rotation slot=0(probe) bound=2 sites=0"),
+  EXPECT_NE(Off.find("entry_checks=off"), std::string::npos);
+  EXPECT_NE(Off.find("scans=" + std::to_string(C0.scans) + "/" +
+                     std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION)),
             std::string::npos);
 }
 

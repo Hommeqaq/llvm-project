@@ -23,7 +23,6 @@ OPTIONAL_APIS = (
     "ejit_init_asan",
     "ejit_asan_rotation_status",
     "ejit_asan_set_entry_checks",
-    "ejit_asan_watch_function",
     "__ejit_asan_gate",
     "__ejit_asan_mismatch",
     "ejit_vp_get_stats",

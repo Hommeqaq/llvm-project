@@ -1231,22 +1231,7 @@ ejit_status_t ejit_asan_dump(void) {
 
 ejit_status_t ejit_asan_set_entry_checks(uint8_t enable) {
 #ifdef EJIT_ASAN
-  ejitAsanSetEntryChecksSuspended(enable == 0);
-  return EJIT_OK;
-#else
-  return EJIT_ERR_DISABLED;
-#endif
-}
-
-ejit_status_t ejit_asan_watch_function(const char *name) {
-#ifdef EJIT_ASAN
-  const StringRef Fn(name ? name : "");
-  if (Fn.size() >= kEJitAsanWatchNameCap) {
-    EJIT_DIAG("watch_function rejected: name too long (cap=%u)",
-              kEJitAsanWatchNameCap - 1);
-    return EJIT_ERR_INVALID_PARAM;
-  }
-  ejitAsanSetWatchFunction(Fn);
+  ejitAsanSetEntryChecksEnabled(enable != 0);
   return EJIT_OK;
 #else
   return EJIT_ERR_DISABLED;
@@ -1255,9 +1240,8 @@ ejit_status_t ejit_asan_watch_function(const char *name) {
 
 ejit_status_t ejit_asan_rotation_status(void) {
 #ifdef EJIT_ASAN
-  // Read-only snapshot of the shared rotation state, callable from any core
-  // at any time (the blob is static storage; no owner or init gate). Cores
-  // that never served a check stay silent to keep the serial ring small.
+  // Read-only snapshot of the shared scheduling state, callable from any
+  // core at any time (the blob is static storage; no owner or init gate).
   const uint32_t UsedSlots = gEJitAsanState.slotsUsed.loadAcquire();
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   uint32_t DriftSites = 0;
@@ -1265,33 +1249,34 @@ ejit_status_t ejit_asan_rotation_status(void) {
     if (gEJitAsanState.sites[Si].published.loadAcquire() &&
         gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift)
       ++DriftSites;
-  EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u drift_sites=%u",
-                UsedSlots, EJIT_ASAN_MAX_SLOTS, Sites, DriftSites);
-  // Per-slot lines are audit depth: VERBOSE only.
+  EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u drift_sites=%u "
+                "entry_checks=%s",
+                UsedSlots, EJIT_ASAN_MAX_SLOTS, Sites, DriftSites,
+                gEJitAsanState.entryChecksEnabled.loadRelaxed() ? "on"
+                                                                : "off");
+  // One line per function: the per-function scan status.
   for (uint32_t I = 0; I < UsedSlots && I < EJIT_ASAN_MAX_SLOTS; ++I) {
     const EJitAsanSlot &S = gEJitAsanState.slots[I];
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u",
-                      I, S.name, S.boundCount.loadRelaxed(),
-                      S.activeSites.loadRelaxed());
+    EJIT_DIAG_RAW("[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u scans=%u",
+                  I, S.name, S.boundCount.loadRelaxed(),
+                  S.activeSites.loadRelaxed(), S.scans.loadRelaxed());
+    ejitDiagPrintThrottle();
   }
+  // Cores that never served a scan stay silent to keep the serial ring
+  // small.
   for (uint32_t I = 0; I < EJIT_ASAN_MAX_CORES; ++I) {
     const EJitAsanCell &C = gEJitAsanState.cells[I];
-    if (C.checks == 0 && C.cycles == 0)
+    if (C.bound == 0 && C.checks == 0)
       continue;
     const char *Name = C.slot < UsedSlots ? gEJitAsanState.slots[C.slot].name
                                           : "";
-    // Sub the NEXT activated call will check: (bound*W - countdown)/W; a
-    // fully drained window reports the last sub-window served.
-    const uint32_t W = EJIT_ASAN_ROTATION_WINDOW;
-    const uint32_t Bound = C.bound ? C.bound : 1;
-    const uint32_t Total = Bound * W;
-    uint32_t Sub = (Total - C.countdown) / W;
-    if (Sub >= Bound)
-      Sub = Bound - 1;
     EJIT_DIAG_RAW(
-        "[EJIT-ASAN] rotation core=%u slot=%u(%s) sub=%u bound=%u "
-        "window=%u/%u cycles=%u checks=%u",
-        I, C.slot, Name, Sub, Bound, C.countdown, Total, C.cycles, C.checks);
+        "[EJIT-ASAN] rotation core=%u slot=%u(%s) bound=%u rank_next=%u "
+        "skip=%u/%u scans=%u/%u sweeps=%u checks=%u",
+        I, C.slot, Name, C.bound, C.nextRank, C.countdown,
+        EJIT_ASAN_SCAN_INTERVAL, C.scans, EJIT_ASAN_SCANS_PER_FUNCTION,
+        C.sweeps, C.checks);
+    ejitDiagPrintThrottle();
   }
   return EJIT_OK;
 #else

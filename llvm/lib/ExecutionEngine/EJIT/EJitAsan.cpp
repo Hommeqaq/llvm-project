@@ -75,10 +75,14 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName) {
   }
   // Table full: reuse a dead slot (one with no published sites). v1 never
   // frees slots on retirement, so only a renamed dead slot is ever safe.
+  // The reuse resets the per-function aggregates so the new function's
+  // status and the rank rotation start from a clean slate.
   for (uint32_t I = 0; I < EJIT_ASAN_MAX_SLOTS; ++I)
     if (St.slots[I].activeSites.loadRelaxed() == 0) {
       EJitAsanSlot &S = St.slots[I];
       ejitAsanCopyName(S.name, sizeof(S.name), FunctionName);
+      S.boundCount.storeRelaxed(0);
+      S.scans.storeRelaxed(0);
       return I;
     }
   return kEJitAsanNoSlot;
@@ -94,23 +98,8 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
       break; // Lost the race to a writer that already raised the maximum.
 }
 
-void ejitAsanSetEntryChecksSuspended(bool Suspended) {
-  gEJitAsanState.entryChecksSuspended.storeRelaxed(Suspended ? 1u : 0u);
-}
-
-void ejitAsanSetWatchFunction(StringRef FunctionName) {
-  const size_t N = FunctionName.size() < kEJitAsanWatchNameCap
-                       ? FunctionName.size()
-                       : kEJitAsanWatchNameCap - 1;
-  for (size_t I = 0; I < N; ++I)
-    gEJitAsanState.watchName[I] = FunctionName[I];
-  gEJitAsanState.watchNameLen.storeRelease(static_cast<uint32_t>(N));
-}
-
-bool ejitAsanWatchMatches(StringRef FunctionName) {
-  const uint32_t N = gEJitAsanState.watchNameLen.loadAcquire();
-  return N != 0 && FunctionName.size() == N &&
-         FunctionName == StringRef(gEJitAsanState.watchName, N);
+void ejitAsanSetEntryChecksEnabled(bool Enabled) {
+  gEJitAsanState.entryChecksEnabled.storeRelaxed(Enabled ? 1u : 0u);
 }
 
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
@@ -152,54 +141,77 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 // hooks); report-only — a mismatch is recorded, the call always continues.
 //===----------------------------------------------------------------------===//
 
-/// Rotation gate, one call per instrumented function entry. At most one
-/// function slot is active per core at a time, and each activated call
-/// checks exactly one bound argument of that function. Returns the
-/// sub-window index to check (0..bound-1) or -1 when this core is not
-/// holding the window for the caller's slot.
+/// Entry-scan gate, one call per instrumented function entry. Each core
+/// runs its own serial schedule: at most one function slot is active per
+/// core at a time, and a core only hands the slot over once it has
+/// completed EJIT_ASAN_SCANS_PER_FUNCTION scans of it. Between two scans
+/// the core skips EJIT_ASAN_SCAN_INTERVAL calls. A scan checks exactly one
+/// bound argument of the active function (all its published fields), so
+/// the returned rank rotates 0..bound-1 across consecutive scans. Returns
+/// the rank to scan or -1 when the serving switch is off, this core is
+/// serving another function, or the calling slot is not armable.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
-  if (gEJitAsanState.entryChecksSuspended.loadRelaxed())
+  if (!gEJitAsanState.entryChecksEnabled.loadRelaxed())
     return -1;
+  if (Slot >= EJIT_ASAN_MAX_SLOTS)
+    return -1; // Stale stub with an out-of-table id: never arm it.
   const uint32_t Core = EJitCoreId::current();
   if (Core >= EJIT_ASAN_MAX_CORES)
     return -1; // Safely degraded: this core never checks.
   EJitAsanCell &C = gEJitAsanState.cells[Core];
-  const uint32_t Live = gEJitAsanState.slotsUsed.loadRelaxed();
-  if (Live == 0)
-    return -1;
-  if (C.countdown == 0) {
-    if (C.checks == 0 && C.cycles == 0 && C.slot == 0) {
-      // Fresh core: arm slot 0's first window instead of skipping it.
-      C.slot = 0;
-    } else {
-      uint32_t Next = C.slot + 1;
-      if (Next >= Live) {
-        Next = 0;
-        ++C.cycles;
-      }
-      C.slot = Next;
-    }
-    // Arm with the slot's current sub-window count, snapshotted for the
-    // whole window; a later registration waits for the next arming.
-    uint32_t Bound = gEJitAsanState.slots[C.slot].boundCount.loadRelaxed();
-    C.bound = Bound ? Bound : 1;
-    C.countdown = C.bound * EJIT_ASAN_ROTATION_WINDOW;
-    if (C.countdown == 0) { // bound x window overflowed: degrade
-      C.bound = 1;
-      C.countdown = EJIT_ASAN_ROTATION_WINDOW;
-    }
+  if (C.bound == 0) {
+    // Idle core: arm the CALLING slot, but only when it is live — a dead
+    // slot can never complete a scan budget and would wedge this core's
+    // schedule forever.
+    const uint32_t Bound = gEJitAsanState.slots[Slot].boundCount.loadRelaxed();
+    if (Bound == 0)
+      return -1;
+    C.slot = Slot;
+    C.bound = Bound;
+    C.scans = 0;
+    C.nextRank = 0;
+    C.countdown = 0; // The first call after arming scans immediately.
+  } else if (C.slot != Slot) {
+    return -1; // This core is serving another function.
   }
-  if (C.slot != Slot)
+  if (C.countdown != 0) {
+    --C.countdown;
     return -1;
-  // Sub-window of this call: from the countdown BEFORE this call consumes
-  // its slot (calls 1..W are sub 0, W+1..2W are sub 1).
-  const int32_t Sub =
-      static_cast<int32_t>((C.bound * EJIT_ASAN_ROTATION_WINDOW - C.countdown) /
-                           EJIT_ASAN_ROTATION_WINDOW);
-  --C.countdown;
+  }
+  // Scan this call: one argument, all its fields.
+  C.countdown = EJIT_ASAN_SCAN_INTERVAL;
+  const int32_t Rank = static_cast<int32_t>(C.nextRank);
+  C.nextRank = C.nextRank + 1 >= C.bound ? 0 : C.nextRank + 1;
+  ++C.scans;
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
-  return Sub;
+  gEJitAsanState.slots[C.slot].scans.fetchAddRelaxed(1);
+  if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION) {
+    // Handoff: the next live slot, cyclic; dead slots are skipped for the
+    // same liveness reason as the arming above (a v1 deviation by design —
+    // a completion-driven handoff must never land on a slot that cannot
+    // scan). With the current slot always live the search always finds
+    // one, at worst the same slot re-armed alone.
+    uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
+    if (Used <= C.slot)
+      Used = C.slot + 1; // A stale slotsUsed read must not clip the search.
+    uint32_t Next = C.slot;
+    for (uint32_t Off = 1; Off <= Used; ++Off) {
+      const uint32_t Cand = (C.slot + Off) % Used;
+      if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
+        Next = Cand;
+        break;
+      }
+    }
+    if (Next <= C.slot)
+      ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
+    C.slot = Next;
+    C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
+    C.scans = 0;
+    C.nextRank = 0;
+    C.countdown = 0; // The next function's first call scans immediately.
+  }
+  return Rank;
 }
 
 /// Stub cold-block hook (the name predates the drift extension). The

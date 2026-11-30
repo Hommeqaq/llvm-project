@@ -59,12 +59,12 @@ int test_ejit_asan_start(void) {
   if (ejit_sre_current_core_id() != 6)
     return -1;
   ejit_set_log_level(EJIT_LOG_INFO);
-  // ASAN test mode: the plain pipeline (PGO off), entry checks focused on
-  // the bound probe (see EJIT_ASAN_CHECK.md).
+  // ASAN test mode: the plain pipeline (PGO off). The entry-check serving
+  // is OFF by default, so the demo enables it here (see EJIT_ASAN_CHECK.md).
   ejit_status_t st = ejit_init_asan(0);
   if (st != EJIT_OK)
     return st;
-  return ejit_asan_watch_function("ejit_asan_bound_probe");
+  return ejit_asan_set_entry_checks(1);
 }
 
 int test_ejit_asan_sample(void) {
@@ -147,9 +147,8 @@ int test_ejit_asan_bound_sample(void) {
 // The family break: call the bound probe with the divergent member
 // FamilyB. Report-only: every call still returns the BAKED computation
 // (scale=7), which is exactly the wrong-answer symptom the entry stub is
-// there to surface. Only this function is instrumented in the demo, so its
-// slot is the only one: the rotation serves it a check on the very first
-// call after any re-arm, regardless of window state.
+// there to surface. The bound probe is the demo's only function with a
+// bound_ptr argument, and its scans fire on the skip-16-scan-1 cadence.
 int test_ejit_asan_bound_inject(void) {
   if (ejit_sre_current_core_id() != 16 ||
       !ejit_is_active("asan_cell", 1))
@@ -161,7 +160,7 @@ int test_ejit_asan_bound_inject(void) {
 }
 
 // The drift half of the entry stub: probeBias never folds, so the stub
-// observes it through the CURRENT bound argument on every activated call.
+// observes it through the CURRENT bound argument on every scan.
 // Move FamilyB's copy away from the compile-time baseline (0): every call
 // now returns the REAL value (7i+1+3) and the dump reports a kind=drift
 // row whose object=bound@<FamilyB> names the member that moved.

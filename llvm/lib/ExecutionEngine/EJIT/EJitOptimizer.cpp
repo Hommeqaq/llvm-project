@@ -185,11 +185,12 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
 #ifdef EJIT_ASAN
 /// Emit the EJIT-ASAN entry stub (see EJIT_ASAN_CHECK.md for the shape) at
 /// the very end of runPipeline, after the last StructFieldPass run and the
-/// audit snapshot, so no later pass can re-fold the check loads. Focus
-/// mode: only the DESIGNATED function gets a stub, and within it only its
-/// lowest bound argument with at most EJIT_ASAN_MAX_ENTRY_FIELDS sites —
-/// folded fields compare their baked constant, drift fields report the
-/// observed value through the hook; everything rejoins — report-only.
+/// audit snapshot, so no later pass can re-fold the check loads. Every
+/// function with its own bound folds gets a stub; one gate call per entry,
+/// and the gate's returned rank selects the bound argument this scan
+/// checks — all of its published fields. Folded fields compare their baked
+/// constant, drift fields report the observed value through the hook;
+/// everything rejoins — report-only.
 static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   EJitAsanCapture *Cap = Ctx.asanCapture;
   if (!Cap || Cap->entryFolds.empty())
@@ -197,12 +198,6 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   Function *F = M.getFunction(Ctx.fnName);
   if (!F || F->isDeclaration())
     return;
-  if (!ejitAsanWatchMatches(Ctx.fnName)) {
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry focus: fn=%s not designated, "
-                      "no stub",
-                      Ctx.fnName.c_str());
-    return;
-  }
   // A fold captured from another function's formals belongs to THAT
   // function's argument list; only the entry's own folds are emittable.
   unsigned Foreign = 0;
@@ -215,13 +210,6 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry stub skipped %u fold(s) owned by "
                       "other module functions fn=%s",
                       Foreign, Ctx.fnName.c_str());
-  // Focus mode serves the lowest own bound argument only, capped at
-  // EJIT_ASAN_MAX_ENTRY_FIELDS of its published sites.
-  uint8_t ServedArg = 0xFF;
-  for (const EJitAsanEntryFold &EF : Cap->entryFolds)
-    if (EF.function == Ctx.fnName && EF.argNo < F->arg_size() &&
-        EF.argNo < ServedArg)
-      ServedArg = EF.argNo;
   const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
   if (Slot == kEJitAsanNoSlot) {
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
@@ -229,19 +217,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     return;
   }
   SmallVector<EJitAsanEntryFold *, 8> Published;
-  unsigned NarrowedArgs = 0, FieldCapped = 0, BudgetSkipped = 0;
-  unsigned ServedCount = 0;
+  unsigned BudgetSkipped = 0;
   for (EJitAsanEntryFold &EF : Cap->entryFolds) {
     if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
       continue; // Counted and logged above.
-    if (EF.argNo != ServedArg) {
-      ++NarrowedArgs;
-      continue;
-    }
-    if (ServedCount >= EJIT_ASAN_MAX_ENTRY_FIELDS) {
-      ++FieldCapped;
-      continue;
-    }
     const uint8_t Kind = EF.folded ? kEJitAsanKindFolded : kEJitAsanKindDrift;
     const uint32_t Site =
         ejitAsanPublishSite(Slot, Ctx.fnName, EF.period, Kind,
@@ -251,23 +230,13 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
       ++BudgetSkipped;
       continue;
     }
-    ++ServedCount;
     EF.siteId = Site;
     Published.push_back(&EF);
   }
-  if (NarrowedArgs)
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry focus narrowed fn=%s "
-                      "served_arg=%u dropped_args=%u",
-                      Ctx.fnName.c_str(), ServedArg, NarrowedArgs);
   if (Published.empty())
-    // Everything own was narrowed or budget-skipped: a gate-only stub
-    // would charge the designated function for nothing.
+    // Everything own was budget-skipped: a gate-only stub would charge the
+    // function for nothing.
     return;
-  if (FieldCapped)
-    // One line per compile, mirroring the version-budget discipline.
-    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: field cap full (cap=%d) fn=%s "
-              "folds=%u",
-              EJIT_ASAN_MAX_ENTRY_FIELDS, Ctx.fnName.c_str(), FieldCapped);
   if (BudgetSkipped)
     // One line per compile, mirroring the version-budget discipline — this
     // capture's remaining folds stay worker-probe-only.
@@ -279,8 +248,12 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     if (!is_contained(RankArgs, EF->argNo))
       RankArgs.push_back(EF->argNo);
   sort(RankArgs);
-  // Before emission: the version goes live only after the compile, so the
-  // next arming on any core serves every bound argument it checks.
+  // Before emission, and only once at least one site is published: this
+  // ordering is the gate's liveness invariant — a nonzero boundCount
+  // implies activeSites >= 1 implies a real stub exists, so an armed slot
+  // can never be a dead slot the claim path might rename. The version goes
+  // live only after the compile, so the next arming on any core serves
+  // every bound argument this stub scans.
   ejitAsanSetSlotBound(Slot, RankArgs.size());
 
   LLVMContext &C = M.getContext();
@@ -320,10 +293,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
       Value *Addr =
           B.CreateInBoundsGEP(B.getInt8Ty(), Arg, B.getInt64(EF->byteOffset));
       if (!EF->folded) {
-        // Drift observation: every activated call reports the field value
-        // through the hook — no comparison here; the hook protocol judges
-        // it against the last-seen baseline. Acquire when the original
-        // load was atomic.
+        // Drift observation: every scan of this argument reports the field
+        // value through the hook — no comparison here; the hook protocol
+        // judges it against the last-seen baseline. Acquire when the
+        // original load was atomic.
         LoadInst *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
         if (EF->atomic)
           V->setAtomic(AtomicOrdering::Acquire);

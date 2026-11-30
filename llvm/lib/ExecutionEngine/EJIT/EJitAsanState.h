@@ -27,13 +27,18 @@
 #include <cstdint>
 #include <type_traits>
 
-// Rotation window: calls per bound-argument sub-window before the gate
-// advances (a slot's window spans bound x window calls). Target-scoped
-// definition from the EJIT_ASAN_ROTATION_WINDOW CMake cache variable; the
-// #ifndef default keeps standalone consumers (host unit tests) independent
-// of the board config.
-#ifndef EJIT_ASAN_ROTATION_WINDOW
-#define EJIT_ASAN_ROTATION_WINDOW 128
+// Entry-scan pacing, target-scoped definitions from the EJIT_ASAN_* CMake
+// cache variables; the #ifndef defaults keep standalone consumers (host
+// unit tests) independent of the board config.
+// Calls one core skips between two scans of the active function: at 16,
+// one scan fires on every 17th call; at 0, every call scans.
+#ifndef EJIT_ASAN_SCAN_INTERVAL
+#define EJIT_ASAN_SCAN_INTERVAL 16
+#endif
+// Scans a core must complete for the active function before the gate hands
+// the core to the next live function slot.
+#ifndef EJIT_ASAN_SCANS_PER_FUNCTION
+#define EJIT_ASAN_SCANS_PER_FUNCTION 128
 #endif
 // Per-core rotation cell capacity. Cores with an id at or above this bound
 // are safely degraded: their gates always report "not active".
@@ -53,19 +58,14 @@ static_assert(EJIT_ASAN_MAX_CORES >= 1 && EJIT_ASAN_MAX_CORES <= 256,
 #ifndef EJIT_ASAN_MAX_SITES
 #define EJIT_ASAN_MAX_SITES 512
 #endif
-// Focus mode: max published entry-stub sites for the designated function's
-// served (lowest) bound argument per compile. Overrun drops the newest
-// folds with a log.
-#ifndef EJIT_ASAN_MAX_ENTRY_FIELDS
-#define EJIT_ASAN_MAX_ENTRY_FIELDS 64
-#endif
-static_assert(EJIT_ASAN_ROTATION_WINDOW >= 1, "rotation window must be >= 1");
-static_assert(EJIT_ASAN_ROTATION_WINDOW <= 0x10000000,
-              "bound x rotation window must fit the uint32 countdown");
+static_assert(EJIT_ASAN_SCAN_INTERVAL <= 0xFFFF,
+              "scan interval must fit the uint32 countdown");
+static_assert(EJIT_ASAN_SCANS_PER_FUNCTION >= 1,
+              "scans per function must be >= 1");
+static_assert(EJIT_ASAN_SCANS_PER_FUNCTION <= 0xFFFF,
+              "scans per function must fit the uint32 tally");
 static_assert(EJIT_ASAN_MAX_SLOTS >= 1, "slot capacity must be >= 1");
 static_assert(EJIT_ASAN_MAX_SITES >= 1, "site budget must be >= 1");
-static_assert(EJIT_ASAN_MAX_ENTRY_FIELDS >= 1,
-              "focus-mode field cap must be >= 1");
 
 namespace llvm {
 namespace ejit {
@@ -76,19 +76,22 @@ constexpr uint32_t kEJitAsanNoSlot = 0xFFFFFFFFu;
 constexpr uint8_t kEJitAsanKindFolded = 0;
 constexpr uint8_t kEJitAsanKindDrift = 1;
 
-// One rotation cell per core. Single writer on the hot path: only the core
-// that owns the cell ever writes it (the gate), so every field is a plain
-// load/store resolving in that core's private L1 — no atomics, no coherence
-// traffic, cache-line padded against false sharing. Other cores read cells
-// only from the read-only rotation-status diagnostic.
+// One scan-scheduling cell per core. Single writer on the hot path: only the
+// core that owns the cell ever writes it (the gate), so every field is a
+// plain load/store resolving in that core's private L1 — no atomics, no
+// coherence traffic, cache-line padded against false sharing. Other cores
+// read cells only from the read-only rotation-status diagnostic.
 struct alignas(64) EJitAsanCell {
-  uint32_t slot;      // Slot this core is currently checking.
-  uint32_t countdown; // Matching calls left in the window; 0 = advance on
-                      // the next gate.
-  uint32_t cycles;    // Completed full rotations (slot wrap-arounds).
-  uint32_t checks;    // Entry checks served by this core; saturates ~4G.
-  uint32_t bound;     // Sub-windows of the armed window; snapshotted at
-                      // arming, a later registration waits for the next.
+  uint32_t slot;      // Slot this core is currently scanning.
+  uint32_t bound;     // 0 = idle: arm on the next call from a live slot.
+                      // Else the argument count snapshotted at arming; a
+                      // later registration waits for the next arming.
+  uint32_t countdown; // Calls left to skip before the next scan; 0 = scan
+                      // on this gate call.
+  uint32_t scans;     // Scans completed for the active function.
+  uint32_t nextRank;  // Argument rank the next scan serves.
+  uint32_t sweeps;    // Completed full sweeps of the slot table.
+  uint32_t checks;    // Scans served by this core; saturates ~4G.
 };
 
 // A function slot in the rotation. Claimed and written only by the emitting
@@ -96,8 +99,10 @@ struct alignas(64) EJitAsanCell {
 struct EJitAsanSlot {
   char name[128];
   EJitAtomicU32 activeSites; // Sites currently published into this slot.
-  EJitAtomicU32 boundCount;  // Monotonic max of sub-windows the slot's
-                            // stubs check; 0 = none registered yet.
+  EJitAtomicU32 boundCount;  // Monotonic max of bound arguments the slot's
+                            // stubs scan; 0 = none registered yet.
+  EJitAtomicU32 scans;       // Aggregate scans served by every core; a
+                            // rotation-status counter, never a gate input.
 };
 
 // One emitted entry-check site: one (specialization version, field check)
@@ -136,9 +141,6 @@ struct EJitAsanSticky {
   EJitAtomicU64 lastSeen;     // Drift baseline, seeded at publish.
 };
 
-// Capacity of the single-function focus name buffer.
-constexpr uint32_t kEJitAsanWatchNameCap = 64;
-
 struct EJitAsanState {
   EJitAsanCell cells[EJIT_ASAN_MAX_CORES];
   EJitAsanSlot slots[EJIT_ASAN_MAX_SLOTS];
@@ -146,15 +148,11 @@ struct EJitAsanState {
   EJitAtomicU32 siteCounter; // Next monotonic site id (single writer).
   EJitAsanSite sites[EJIT_ASAN_MAX_SITES];
   EJitAsanSticky sticky[EJIT_ASAN_MAX_SITES];
-  // Serving switch: 0 = serve (the loader-zero default), 1 = the gate
-  // returns -1 for every call. Settable from any core; takes effect on the
-  // next call without recompiling anything.
-  EJitAtomicU32 entryChecksSuspended;
-  // Single-function focus: the entry-stub emitter matches the compiling
-  // function against this name; len 0 = nothing designated, no stubs.
-  // Written name-then-length (release); read length (acquire) then bytes.
-  EJitAtomicU32 watchNameLen;
-  char watchName[kEJitAsanWatchNameCap];
+  // Serving switch, shared by every core: 0 = OFF (the loader-zero product
+  // default — the gate returns -1 for every call until
+  // ejit_asan_set_entry_checks(1)), 1 = serving. Settable from any core;
+  // takes effect on every core's next call without recompiling anything.
+  EJitAtomicU32 entryChecksEnabled;
 };
 
 // The blob must be a real implicit-lifetime object: loader-zero-filled, no
@@ -190,21 +188,12 @@ inline void ejitAsanCopyName(char *Dst, size_t Cap, StringRef Src) {
 // slots and the caller must skip instrumenting this version.
 uint32_t ejitAsanClaimSlot(StringRef FunctionName);
 
-// Monotonic running max of the slot's sub-window count; the gate snapshots
-// it when arming a window.
+// Monotonic running max of the slot's bound-argument count; a core
+// snapshots it when arming the slot.
 void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound);
 
-// Flip the serving switch (EJitAsanState::entryChecksSuspended).
-void ejitAsanSetEntryChecksSuspended(bool Suspended);
-
-// Designate the single function the entry stubs serve (focus mode); an
-// empty name clears the designation. The public API rejects overlong
-// names; this internal setter truncates instead.
-void ejitAsanSetWatchFunction(StringRef FunctionName);
-
-// True when FunctionName is the designated focus target (false when
-// nothing is designated).
-bool ejitAsanWatchMatches(StringRef FunctionName);
+// Flip the serving switch (EJitAsanState::entryChecksEnabled).
+void ejitAsanSetEntryChecksEnabled(bool Enabled);
 
 // Publish one emitted site and return its id. Fields must be fully known;
 // the id is what the emitted stub embeds. Kind selects the hook protocol
@@ -221,8 +210,9 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 // Entry-stub hooks, implemented in EJitAsan.cpp. EJit::init registers their
 // addresses with the compile driver (like the value-profiling hooks) so the
 // emitted stubs resolve them through the absolute-symbol path. The gate
-// returns the bound-argument sub-window index to check (0..bound-1) or -1
-// when this core is not holding the window for the caller's slot.
+// returns the bound-argument rank to scan this call (0..bound-1; one
+// argument, all its fields) or -1 when the serving switch is off or this
+// core is serving another function.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot);
 extern "C" void __ejit_asan_mismatch(uint32_t SiteId, const void *Arg,
                                      uint64_t ValueSeen);

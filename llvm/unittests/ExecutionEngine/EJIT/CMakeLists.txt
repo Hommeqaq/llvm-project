@@ -41,6 +41,16 @@ if(EJIT_ASAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   target_sources(EJITTests PRIVATE EJitAsanTest.cpp)
   target_include_directories(EJITTests PRIVATE
     "${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT")
+  # The test TU reads the same pacing knobs as the linked gate code; without
+  # these definitions it would silently fall back to the header defaults
+  # while the gate runs on the configured values.
+  target_compile_definitions(EJITTests PRIVATE
+    EJIT_ASAN_SCAN_INTERVAL=${EJIT_ASAN_SCAN_INTERVAL}
+    EJIT_ASAN_SCANS_PER_FUNCTION=${EJIT_ASAN_SCANS_PER_FUNCTION}
+    EJIT_ASAN_MAX_SLOTS=${EJIT_ASAN_MAX_SLOTS}
+    EJIT_ASAN_MAX_CORES=${EJIT_ASAN_MAX_CORES}
+    EJIT_ASAN_MAX_SITES=${EJIT_ASAN_MAX_SITES}
+    EJIT_ASAN_STEP_BUDGET=${EJIT_ASAN_STEP_BUDGET})
 endif()
 
 # The value-profile test sources are #ifdef EJIT_SRE_PGO_VALUE_PROFILE-gated,
