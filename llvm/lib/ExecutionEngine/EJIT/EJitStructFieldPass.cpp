@@ -2872,6 +2872,22 @@ void EJitStructFieldPass::captureDriftSites(const Module &M,
           Uncovered("offset-not-in-field-metadata", I);
           continue;
         }
+        {
+          // Only a load the verifier could actually observe is attributed
+          // to ASAN's fold suppression; a broken width keeps its honest
+          // reason.
+          const unsigned W = LI->getType()->isIntegerTy()
+                                 ? LI->getType()->getIntegerBitWidth()
+                                 : 0;
+          const bool Verifiable =
+              W == 1 || W == 8 || W == 16 || W == 32 || W == 64;
+          if (asanNoFoldLoads_ && Verifiable) {
+            // Recognized and foldable, but ASAN mode kept the load real;
+            // the field itself stays covered by the full-scope watch.
+            Uncovered("fold-suppressed-asan", I);
+            continue;
+          }
+        }
         Uncovered("unsupported-type", I);
       }
     }
@@ -2986,6 +3002,12 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       ++totalLoads;
 #endif
 
+#ifdef EJIT_ASAN
+      // ASAN mode suppresses the annotation-driven root bake too: a baked
+      // root pointer would let later address folding bake the pointee
+      // fields, and the business computation must read the real memory.
+      if (!asanNoFoldLoads_)
+#endif
       if (Constant *C = tryReplacePeriodPointerBase(
               LI, gvPeriodMap_, registry_, DL)) {
 #ifdef EJIT_ASAN
@@ -3005,6 +3027,15 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
         continue;
 #ifdef EJIT_DIAG_ENABLE
       ++periodConstLoads;
+#endif
+#ifdef EJIT_ASAN
+      if (asanNoFoldLoads_)
+        // ASAN mode: the annotated load survives into the version, and the
+        // final drift walk captures it as an observation site with the
+        // compile-time value as its baseline. Everything below (the fold
+        // patterns and the fold-time capture) is annotation-truth-driven
+        // and stays unreachable; dimension substitution is not.
+        continue;
 #endif
 
       Value *PtrOp = LI->getPointerOperand();

@@ -658,7 +658,7 @@ TEST(EJitAsan, MismatchHookDriftProtocolObservesAndFreezes) {
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 2u);
 }
 
-TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
+TEST(EJitAsan, EmitsDriftObservationStubForBoundField) {
   for (bool Enabled : {false, true}) {
     SCOPED_TRACE(Enabled);
     resetAsanBlob();
@@ -672,32 +672,27 @@ TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
     Ctx.dimensions.push_back({"cell", 1});
     Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Object),
                                   /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-    Ctx.asanEntryChecks = Enabled;
+    Ctx.asanMode = Enabled;
     EJitAsanCapture Capture;
     Ctx.asanCapture = &Capture;
 
     EJitOptimizer(Registry).runPipeline(*M, Ctx);
     ASSERT_FALSE(verifyModule(*M, &errs()));
 
-    // The fold happened in both runs: the entry returns the baked constant
-    // and the capture recorded one constant-offset bound fold.
     ReturnInst *Ret = nullptr;
     for (Instruction &I : instructions(M->getFunction("probe")))
       if (auto *R = dyn_cast<ReturnInst>(&I))
         Ret = R;
-    auto *Baked = dyn_cast_or_null<ConstantInt>(Ret->getReturnValue());
-    ASSERT_NE(Baked, nullptr);
-    EXPECT_EQ(Baked->getZExtValue(), kBoundExpected);
-    ASSERT_EQ(Capture.entryFolds.size(), 1u);
-    const auto &EF = Capture.entryFolds.front();
-    EXPECT_EQ(EF.argNo, 1u);
-    EXPECT_EQ(EF.byteOffset, kBoundFieldOffset);
-    EXPECT_EQ(EF.expected, kBoundExpected);
-    EXPECT_EQ(EF.width, 32u);
 
     if (!Enabled) {
-      // Mode off: the fold and its capture are unchanged, but no stub is
-      // emitted and no site is published.
+      // Mode off: the annotation folds as always — the entry returns the
+      // baked constant — and no stub or site exists.
+      auto *Baked = dyn_cast_or_null<ConstantInt>(Ret->getReturnValue());
+      ASSERT_NE(Baked, nullptr);
+      EXPECT_EQ(Baked->getZExtValue(), kBoundExpected);
+      ASSERT_EQ(Capture.entryFolds.size(), 1u);
+      const auto &EF = Capture.entryFolds.front();
+      EXPECT_EQ(EF.folded, true);
       EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 0u);
       EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 0u);
       EXPECT_EQ(EF.siteId, kEJitAsanNoSite);
@@ -705,8 +700,18 @@ TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
       continue;
     }
 
-    // Mode on: gate call once in the entry head, one check load compared
-    // against the baked constant, and the mismatch hook reachable.
+    // Mode on: the version is annotation-blind — the load SURVIVES, the
+    // entry returns the REAL loaded value, and the stub observes the field
+    // through the current argument instead of comparing a baked constant.
+    auto *Live = dyn_cast_or_null<LoadInst>(Ret->getReturnValue());
+    ASSERT_NE(Live, nullptr);
+    ASSERT_EQ(Capture.entryFolds.size(), 1u);
+    const auto &EF = Capture.entryFolds.front();
+    EXPECT_EQ(EF.folded, false);
+    EXPECT_EQ(EF.argNo, 1u);
+    EXPECT_EQ(EF.byteOffset, kBoundFieldOffset);
+    EXPECT_EQ(EF.expected, kBoundExpected); // The observed baseline.
+    EXPECT_EQ(EF.width, 32u);
     EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
     EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 1u);
     ASSERT_NE(EF.siteId, kEJitAsanNoSite);
@@ -715,6 +720,7 @@ TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
     EXPECT_EQ(S.published.loadRelaxed(), 1u);
     EXPECT_STREQ(S.function, "probe");
     EXPECT_STREQ(S.period, "cell");
+    EXPECT_EQ(S.kind, kEJitAsanKindDrift);
     EXPECT_EQ(S.argNo, 1u);
     EXPECT_EQ(S.byteOffset, kBoundFieldOffset);
     EXPECT_EQ(S.expected, kBoundExpected);
@@ -722,6 +728,10 @@ TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
     EXPECT_EQ(S.slot, 0u);
     EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(), 1u);
     EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
+    // Publish seeded the drift baseline so the first observation cannot
+    // report a pseudo-change.
+    EXPECT_EQ(gEJitAsanState.sticky[EF.siteId].lastSeen.loadRelaxed(),
+              kBoundExpected);
     bool SawCheck = false;
     for (Instruction &I : instructions(M->getFunction("probe")))
       if (auto *Cmp = dyn_cast<ICmpInst>(&I))
@@ -729,17 +739,17 @@ TEST(EJitAsan, EmitsEntryStubForConstantOffsetBoundFold) {
           if (auto *K = dyn_cast<ConstantInt>(Cmp->getOperand(1)))
             if (K->getZExtValue() == kBoundExpected)
               SawCheck = true;
-    EXPECT_TRUE(SawCheck);
+    EXPECT_FALSE(SawCheck); // Observation only: nothing is compared.
   }
 }
 
-TEST(EJitAsan, UnrolledLoopBoundFoldsGetEntryStubs) {
-  // Same bound-fold machinery as EJitPointerPeriod's loop-unroll fixture.
-  // The loop carries llvm.loop.unroll.full: by the last StructFieldPass run
-  // the PHI induction variable is gone and each unrolled copy has a
-  // CONSTANT offset — exactly the shape the entry stub covers. All four
-  // folds must be captured (each with its own field offset and expected
-  // value) behind ONE gate call at the function entry.
+TEST(EJitAsan, UnrolledLoopBoundSurvivorsGetDriftStubs) {
+  // Same bound machinery as EJitPointerPeriod's loop-unroll fixture. The
+  // loop carries llvm.loop.unroll.full: the PHI induction variable is gone
+  // and each unrolled copy has a CONSTANT offset. ASAN mode keeps the four
+  // annotated loads real (annotation-blind version); the drift walk
+  // captures each as an observation site with its own offset and observed
+  // baseline behind ONE gate call at the function entry.
   resetAsanBlob();
   LLVMContext C;
   SMDiagnostic Err;
@@ -780,22 +790,24 @@ TEST(EJitAsan, UnrolledLoopBoundFoldsGetEntryStubs) {
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({Data, sizeof(Data), /*argIndex=*/2,
                                 /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
   EJitOptimizer(Registry).runPipeline(*M, Ctx);
   ASSERT_FALSE(verifyModule(*M, &errs()));
   ASSERT_EQ(Capture.entryFolds.size(), 4u);
-  // One gate call for the whole entry; one check (and one hook call) per
-  // unrolled fold.
+  // One gate call for the whole entry; one observation (and one hook call)
+  // per unrolled survivor.
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 4u);
   std::set<uint64_t> Offsets, Expecteds;
   for (const auto &EF : Capture.entryFolds) {
+    EXPECT_EQ(EF.folded, false);
     EXPECT_EQ(EF.argNo, 2u);
     EXPECT_EQ(EF.width, 8u);
     EXPECT_NE(EF.siteId, kEJitAsanNoSite);
+    EXPECT_EQ(gEJitAsanState.sites[EF.siteId].kind, kEJitAsanKindDrift);
     Offsets.insert(EF.byteOffset);
     Expecteds.insert(EF.expected);
   }
@@ -806,14 +818,18 @@ TEST(EJitAsan, UnrolledLoopBoundFoldsGetEntryStubs) {
   EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
 }
 
-TEST(EJitAsan, EntryStubEndToEndRecordsDivergentBuffer) {
+TEST(EJitAsan, AsanModeBoundProbeReturnsRealValueAndRecordsDrift) {
+  // The business-immunity contract, end to end: the ASAN-mode version is
+  // annotation-blind, so a divergent family member returns the REAL field
+  // value (never a baked constant), and the stub's scan records the
+  // annotation-breaking transfer as drift evidence.
   resetAsanBlob();
   enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   auto C = std::make_unique<LLVMContext>();
   auto M = makeBoundFoldModule(*C);
   ASSERT_TRUE(M);
-  // The snapshot the compile baked from (field at +4 = expected value).
+  // The snapshot the compile observed (field at +4 = expected value).
   uint64_t Good[1] = {uint64_t(kBoundExpected) << 32};
   // A divergent family member: same field offset, different value. The
   // field is the u32 at offset 4, so 0x77abcdef occupies bytes 4..7.
@@ -825,12 +841,13 @@ TEST(EJitAsan, EntryStubEndToEndRecordsDivergentBuffer) {
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Good),
                                /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
   EJitOptimizer(Registry).runPipeline(*M, Ctx);
   ASSERT_FALSE(verifyModule(*M, &errs()));
   ASSERT_EQ(Capture.entryFolds.size(), 1u);
+  ASSERT_EQ(Capture.entryFolds.front().folded, false);
   const uint32_t Site = Capture.entryFolds.front().siteId;
   ASSERT_NE(Site, kEJitAsanNoSite);
 
@@ -851,25 +868,140 @@ TEST(EJitAsan, EntryStubEndToEndRecordsDivergentBuffer) {
   auto *Probe =
       jitTargetAddressToFunction<int32_t (*)(uint8_t, void *)>(Sym.getValue());
 
-  // First call: fresh core arms this function's slot, the check runs against
-  // the divergent buffer, and the hook records it.
-  EXPECT_EQ(Probe(1, Bad), static_cast<int32_t>(kBoundExpected));
+  // First call: fresh core arms this function's slot and scans. The entry
+  // returns the REAL divergent value — annotation errors cannot corrupt
+  // the business computation — and the hook records the transfer against
+  // the compile-time baseline.
+  EXPECT_EQ(Probe(1, Bad), 0x77abcdef);
   const EJitAsanSticky &R = gEJitAsanState.sticky[Site];
   EXPECT_EQ(R.recorded.loadRelaxed(), 2u);
   EXPECT_EQ(R.firstValue, 0x77abcdefu);
   // LE host: the stub's typed load of the field at +4 of the divergent
   // buffer sees the u32 formed by bytes 4..7.
   EXPECT_EQ(R.firstArg, reinterpret_cast<uint64_t>(Bad));
-  EXPECT_EQ(R.count.loadRelaxed(), 1u);
-  // Report-only: the call returned the BAKED constant, not the buffer value.
-  // Skip cadence: the next EJIT_ASAN_SCAN_INTERVAL calls are skipped, and a
-  // consistent family member on the next scan records nothing new.
+  EXPECT_EQ(R.samples.loadRelaxed(), 1u);
+  EXPECT_EQ(R.driftChanges.loadRelaxed(), 1u);
+  EXPECT_EQ(R.lastSeen.loadRelaxed(), 0x77abcdefu);
+  // The skip cadence: the next EJIT_ASAN_SCAN_INTERVAL calls are skipped
+  // and the consistent member's next scan observes the baseline again — a
+  // second transfer back (lastSeen returns to the compile-time value).
   for (unsigned K = 0; K <= EJIT_ASAN_SCAN_INTERVAL; ++K)
     EXPECT_EQ(Probe(1, Good), static_cast<int32_t>(kBoundExpected));
-  EXPECT_EQ(R.count.loadRelaxed(), 1u);
-  EXPECT_EQ(R.firstArg, reinterpret_cast<uint64_t>(Bad));
+  EXPECT_EQ(R.samples.loadRelaxed(), 2u);
+  EXPECT_EQ(R.driftChanges.loadRelaxed(), 2u);
+  EXPECT_EQ(R.lastSeen.loadRelaxed(), kBoundExpected);
   EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
   EJitCoreId::resetForTest();
+}
+
+TEST(EJitAsan, AsanModeGlobalFieldFollowsRealValueAndReportsDrift) {
+  // The global-field half of business immunity: the ASAN-mode version keeps
+  // the annotated GV load real, so the business value follows the live data
+  // (an annotation error cannot bake a stale constant), and the worker's
+  // full-scope scan reports the transfer as drift evidence.
+  resetAsanBlob();
+  uint32_t Data[2][10];
+  for (unsigned I = 0; I < 10; ++I) {
+    Data[0][I] = 7;
+    Data[1][I] = 11;
+  }
+  PeriodArrayRegistry Registry;
+  Registry.registerArray("cell", "cfg", Data, 2);
+  auto C = std::make_unique<LLVMContext>();
+  SMDiagnostic Err;
+  auto M = parseAssemblyString(R"(
+    @cfg = external global [2 x [10 x i32]], !ejit.metadata !0
+    define i32 @probe(i8 %cell) !ejit.metadata !3 {
+    entry:
+      %p = getelementptr inbounds [2 x [10 x i32]], ptr @cfg, i64 0, i64 1, i64 0
+      %v = load i32, ptr %p, align 4, !ejit.period_const !7
+      ret i32 %v
+    }
+    !0 = !{!1, !2}
+    !1 = !{!"ejit_group_indexed", !"cell", i64 2}
+    !2 = !{!"ejit_period_const_field", i64 0}
+    !3 = distinct !{!4, !5}
+    !4 = !{!"ejit_entry"}
+    !5 = !{!"ejit_dim", !"cell", i32 0}
+    !7 = !{}
+  )",
+                               Err, *C);
+  ASSERT_TRUE(M);
+  SpecializationContext Ctx;
+  Ctx.fnName = "probe";
+  Ctx.dimensions.push_back({"cell", 1});
+  Ctx.asanMode = true;
+  EJitAsanCapture Capture;
+  Ctx.asanCapture = &Capture;
+  EJitOptimizer(Registry).runPipeline(*M, Ctx);
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+  // The annotated load SURVIVED the pipeline (no stub: no bound argument),
+  // and the drift walk reports it fold-suppressed while the GV enumeration
+  // keeps the field itself watched.
+  ReturnInst *Ret = nullptr;
+  for (Instruction &I : instructions(M->getFunction("probe")))
+    if (auto *R = dyn_cast<ReturnInst>(&I))
+      Ret = R;
+  ASSERT_NE(Ret, nullptr);
+  EXPECT_NE(dyn_cast_or_null<LoadInst>(Ret->getReturnValue()), nullptr);
+  EXPECT_EQ(Capture.entryFolds.size(), 0u);
+  EXPECT_EQ(Capture.driftUncovered, 1u);
+  ASSERT_EQ(Capture.annotatedFields.size(), 1u);
+  ASSERT_EQ(Capture.annotatedFields.front().base,
+            reinterpret_cast<uintptr_t>(Data));
+
+  // Execute the specialized function for real: the annotated FIELD load
+  // stayed real, so the returned value follows the live data. (The fixture
+  // hard-codes the instance index — the dim-substitution-adjacent-to-
+  // suppression interaction is not exercised here.) Resolve the registered
+  // array as the module's external @cfg so the JIT'd load reads the very
+  // memory the verifier watches.
+  auto J = cantFail(orc::LLJITBuilder().create());
+  orc::SymbolMap Syms;
+  Syms[J->mangleAndIntern("cfg")] = orc::ExecutorSymbolDef(
+      orc::ExecutorAddr::fromPtr(&Data), JITSymbolFlags::Exported);
+  cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Syms))));
+  cantFail(J->addIRModule(
+      orc::ThreadSafeModule(std::move(M), std::move(C))));
+  auto Sym = cantFail(J->lookup("probe"));
+  auto *Probe =
+      jitTargetAddressToFunction<int32_t (*)(uint8_t)>(Sym.getValue());
+  EXPECT_EQ(Probe(0), 11);
+  __atomic_store_n(&Data[1][0], 9u, __ATOMIC_RELEASE);
+  EXPECT_EQ(Probe(0), 9);
+
+  // The worker's full-scope scan reports the transfer as drift evidence.
+  EJitCompileRequest Req{};
+  Req.funcIndex = 44;
+  Req.generation = 1;
+  Req.numDims = 1;
+  Req.dims[0] = {0, 1};
+  Req.versions[0] = 1;
+  EJitSharedTaskPool Pool;
+  EJitAsan Verifier;
+  Verifier.onCompiled(Req, reinterpret_cast<uintptr_t>(&codeMarker),
+                      std::move(Capture));
+  auto Level = ejit_get_log_level();
+  ejit_set_log_level(EJIT_LOG_INFO);
+  auto Dump = [&] {
+    testing::internal::CaptureStdout();
+    EXPECT_TRUE(Verifier.dumpNow(Pool));
+    return testing::internal::GetCapturedStdout();
+  };
+  // Baseline: both instances directly watched (nothing is folded-covered in
+  // ASAN mode), nothing changed yet.
+  auto First = Dump();
+  EXPECT_EQ(First.find("src=metadata kind=drift"), std::string::npos);
+  EXPECT_NE(First.find("fullscope_sites=2/4096"), std::string::npos);
+  EXPECT_NE(First.find("fullscope_folded=0"), std::string::npos);
+  EXPECT_NE(First.find("fullscope_changed=0"), std::string::npos);
+  // The transfer on the served instance reports a DRIFT row.
+  __atomic_store_n(&Data[1][0], 13u, __ATOMIC_RELEASE);
+  auto Drifted = Dump();
+  EXPECT_NE(Drifted.find("instance=1/2 src=metadata"), std::string::npos);
+  EXPECT_NE(Drifted.find("kind=drift"), std::string::npos);
+  EXPECT_NE(Drifted.find("initial=0x9 last=0xd"), std::string::npos);
+  ejit_set_log_level(Level);
 }
 
 TEST(EJitAsan, DumpReportsEntryRowsAndStats) {
@@ -910,13 +1042,13 @@ TEST(EJitAsan, DumpReportsEntryRowsAndStats) {
 }
 
 TEST(EJitAsan, SkipsEntryFoldsOwnedByOtherEntries) {
-  // The capture pass runs over every defined function of the module, and a
-  // fold reached through a second ejit_entry's bound FORMAL belongs to
+  // The drift walk runs over every defined function of the module, and a
+  // record reached through a second ejit_entry's bound FORMAL belongs to
   // THAT function's argument list, not to the specialized entry's. The
   // emitter must not index the specialized function's arguments with it:
   // pin the regression where this shape crashed the worker compile
-  // (review P1: probe, bound arg 1, calls helper — a second entry whose
-  // bound formal is index 2; helper's fold used to be emitted into probe).
+  // (review P1: a second entry's bound record used to be emitted into
+  // the specialized entry, indexing its argument list out of range).
   resetAsanBlob();
   LLVMContext C;
   SMDiagnostic Err;
@@ -924,10 +1056,10 @@ TEST(EJitAsan, SkipsEntryFoldsOwnedByOtherEntries) {
     declare void @observe(i32)
     define i32 @probe(i8 %cell, ptr %cfg) !ejit.metadata !0 {
     entry:
-      %r = call i32 @helper(i8 %cell, ptr %cfg, ptr %cfg)
+      %r = call i32 @helper(i8 %cell, ptr %cfg)
       ret i32 %r
     }
-    define i32 @helper(i8 %cell, ptr %cfg, ptr %h) !ejit.metadata !5 {
+    define i32 @helper(i8 %cell, ptr %h) !ejit.metadata !5 {
     entry:
       %p = getelementptr inbounds i8, ptr %h, i64 4
       %v = load i32, ptr %p, !ejit.period_const !7
@@ -941,7 +1073,7 @@ TEST(EJitAsan, SkipsEntryFoldsOwnedByOtherEntries) {
     !7 = !{}
     !8 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !9}
     !9 = !{i64 4, i64 4}
-    !10 = !{!"ejit_bound_ptr", !"cell", i32 2, i64 8, !9}
+    !10 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !9}
   )",
                                Err, C);
   ASSERT_TRUE(M);
@@ -952,20 +1084,22 @@ TEST(EJitAsan, SkipsEntryFoldsOwnedByOtherEntries) {
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Object),
                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
   EJitOptimizer(Registry).runPipeline(*M, Ctx);
   ASSERT_FALSE(verifyModule(*M, &errs()));
-  // Helper's fold IS captured (with its own function name and argument
-  // index), and NOTHING is emitted into probe: no site, no stub. (Before
-  // the fix this crashed inside the emitter with F->getArg(2) on probe's
-  // two-argument list.)
+  // Helper's surviving annotated load IS captured by the drift walk (with
+  // its own function name and argument index, baseline observed from the
+  // shared view), and NOTHING is emitted into probe: no site, no stub.
+  // (Before the fix this crashed inside the emitter with F->getArg(2) on
+  // probe's two-argument list.)
   ASSERT_EQ(Capture.entryFolds.size(), 1u);
   const auto &EF = Capture.entryFolds.front();
   EXPECT_EQ(EF.function, "helper");
-  EXPECT_EQ(EF.argNo, 2u);
+  EXPECT_EQ(EF.argNo, 1u);
+  EXPECT_EQ(EF.folded, false);
   EXPECT_EQ(EF.siteId, kEJitAsanNoSite);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 0u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 0u);
@@ -1272,12 +1406,12 @@ TEST(EJitAsan, DriftWalkClassifiesUncoveredSurvivors) {
   EXPECT_NE(Out.find("reason=invalid-bound-offset"), std::string::npos);
 }
 
-TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
-  // One entry, two annotated fields through the same bound argument: one
-  // folds (plain load, baked constant), one survives as atomic (a drift
-  // observation). The merged stub has ONE gate, ONE switch case for the
-  // single bound argument, a comparison for the folded field, and an
-  // unconditional observation call for the drift field.
+TEST(EJitAsan, EmitsMergedStubOfDriftObservations) {
+  // One entry, two annotated fields through the same bound argument — one
+  // plain load, one atomic. ASAN mode keeps both real (annotation-blind
+  // version); the merged stub has ONE gate, ONE switch case for the single
+  // bound argument, and an unconditional observation call per field, each
+  // carrying its source's atomicity.
   resetAsanBlob();
   auto C = std::make_unique<LLVMContext>();
   SMDiagnostic Err;
@@ -1302,7 +1436,7 @@ TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
   )",
                                Err, *C);
   ASSERT_TRUE(M);
-  // Field at +0 = drift baseline, field at +4 = folded constant.
+  // Field at +0 (atomic), field at +4 (plain): both observed, not folded.
   uint64_t Object[1] = {0x1122334400000000ULL | 0xCAFEBABE};
   PeriodArrayRegistry Registry;
   SpecializationContext Ctx;
@@ -1310,40 +1444,44 @@ TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Object),
                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
   EJitOptimizer(Registry).runPipeline(*M, Ctx);
   ASSERT_FALSE(verifyModule(*M, &errs()));
   ASSERT_EQ(Capture.entryFolds.size(), 2u);
-  const EJitAsanEntryFold *Folded = nullptr, *Drift = nullptr;
+  const EJitAsanEntryFold *Atomic = nullptr, *Plain = nullptr;
   for (const auto &EF : Capture.entryFolds) {
-    if (EF.folded)
-      Folded = &EF;
+    EXPECT_EQ(EF.folded, false);
+    if (EF.byteOffset == 0u)
+      Atomic = &EF;
     else
-      Drift = &EF;
+      Plain = &EF;
   }
-  ASSERT_NE(Folded, nullptr);
-  ASSERT_NE(Drift, nullptr);
-  EXPECT_EQ(Folded->byteOffset, 4u);
-  EXPECT_EQ(Folded->expected, 0x11223344u);
-  EXPECT_EQ(Drift->byteOffset, 0u);
-  EXPECT_EQ(Drift->expected, 0xCAFEBABEu);
-  EXPECT_TRUE(Drift->atomic);
+  ASSERT_NE(Atomic, nullptr);
+  ASSERT_NE(Plain, nullptr);
+  EXPECT_EQ(Plain->byteOffset, 4u);
+  EXPECT_EQ(Plain->expected, 0x11223344u);
+  EXPECT_EQ(Atomic->byteOffset, 0u);
+  EXPECT_EQ(Atomic->expected, 0xCAFEBABEu);
+  EXPECT_TRUE(Atomic->atomic);
+  EXPECT_FALSE(Plain->atomic);
 
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 2u);
-  EXPECT_NE(Folded->siteId, kEJitAsanNoSite);
-  EXPECT_NE(Drift->siteId, kEJitAsanNoSite);
-  EXPECT_EQ(gEJitAsanState.sites[Folded->siteId].kind, kEJitAsanKindFolded);
-  EXPECT_EQ(gEJitAsanState.sites[Drift->siteId].kind, kEJitAsanKindDrift);
+  EXPECT_NE(Plain->siteId, kEJitAsanNoSite);
+  EXPECT_NE(Atomic->siteId, kEJitAsanNoSite);
+  EXPECT_EQ(gEJitAsanState.sites[Plain->siteId].kind, kEJitAsanKindDrift);
+  EXPECT_EQ(gEJitAsanState.sites[Atomic->siteId].kind, kEJitAsanKindDrift);
   EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
   EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(), 2u);
-  // Publish seeded the drift baseline so the first observation cannot
+  // Publish seeded each drift baseline so the first observation cannot
   // report a pseudo-change.
-  EXPECT_EQ(gEJitAsanState.sticky[Drift->siteId].lastSeen.loadRelaxed(),
+  EXPECT_EQ(gEJitAsanState.sticky[Atomic->siteId].lastSeen.loadRelaxed(),
             0xCAFEBABEu);
+  EXPECT_EQ(gEJitAsanState.sticky[Plain->siteId].lastSeen.loadRelaxed(),
+            0x11223344u);
   // One switch with one case (a single bound argument), keeping the
   // per-call cost to exactly one argument's checks.
   SwitchInst *Rot = nullptr;
@@ -1352,9 +1490,9 @@ TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
       Rot = Sw;
   ASSERT_NE(Rot, nullptr);
   EXPECT_EQ(Rot->getNumCases(), 1u);
-  // The stub's drift observation load carries the source's atomicity
-  // (Acquire); the folded compare load stays plain. Trace each hook's
-  // value argument back through its zext to the emitted load.
+  // Each observation load carries its source's atomicity (Acquire vs
+  // plain). Trace each hook's value argument back through its zext to the
+  // emitted load.
   unsigned AtomicVals = 0, PlainVals = 0;
   for (Instruction &I : instructions(M->getFunction("probe")))
     if (auto *CI = dyn_cast<CallInst>(&I))
@@ -1416,7 +1554,7 @@ TEST(EJitAsan, EmitsPerArgumentScanCases) {
                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
   Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Bufs[1]),
                                 /*size=*/8, /*argIndex=*/2, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
@@ -1522,7 +1660,7 @@ TEST(EJitAsan, EmitsAllFieldsUncapped) {
   Ctx.fnName = "probe";
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({Buf, Fields * 4, /*argIndex=*/1, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
@@ -1580,7 +1718,7 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   Ctx.dimensions.push_back({"cell", 1});
   Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Good),
                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
-  Ctx.asanEntryChecks = true;
+  Ctx.asanMode = true;
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
   EJitOptimizer(Registry).runPipeline(*M, Ctx);

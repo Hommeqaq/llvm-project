@@ -337,6 +337,7 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
   EJitStructFieldPass Pass(Registry, Ctx.boundPointers, Ctx.fnName,
                            LocalPeriods);
+  Pass.setAsanNoFoldLoads(Ctx.asanMode);
   Pass.initFromModule(M);
   Pass.captureDriftSites(M, *Ctx.asanCapture);
 }
@@ -640,7 +641,7 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
 #endif
 #ifdef EJIT_ASAN
     captureAsanDrift(M, ctx, registry_);
-    if (ctx.asanEntryChecks)
+    if (ctx.asanMode)
       emitAsanEntryChecks(M, ctx);
 #endif
     EJIT_DIAG_VERBOSE("pipeline done (Tier-2) func=%s key=0x%016lx",
@@ -657,7 +658,7 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
 #endif
 #ifdef EJIT_ASAN
   captureAsanDrift(M, ctx, registry_);
-  if (ctx.asanEntryChecks)
+  if (ctx.asanMode)
     emitAsanEntryChecks(M, ctx);
 #endif
   EJIT_DIAG_VERBOSE("pipeline done func=%s key=0x%016lx", ctx.fnName.c_str(),
@@ -1098,6 +1099,7 @@ void EJitOptimizer::runStructFieldPass(
   EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
 #ifdef EJIT_ASAN
   structField.setAsanCapture(ctx.asanCapture);
+  structField.setAsanNoFoldLoads(ctx.asanMode);
 #endif
   structField.initFromModule(M);
   for (Function &F : M.functions())

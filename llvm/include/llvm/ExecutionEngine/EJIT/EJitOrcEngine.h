@@ -101,9 +101,13 @@ struct SpecializationContext {
   uint64_t cacheKey = 0;
 #ifdef EJIT_ASAN
   EJitAsanCapture *asanCapture = nullptr;
-  /// When set (ejit_init_asan), the pipeline-end emitter inserts the
-  /// entry-check stub for captured bound folds.
-  bool asanEntryChecks = false;
+  /// The ASAN-mode flag (set from config_.enableAsan / ejit_init_asan).
+  /// Compiles insert the entry stub for the capture's bound records AND
+  /// stay annotation-blind: period_const and bound-pointee folds are
+  /// suppressed so the version computes from real loads and annotation
+  /// errors cannot corrupt business results (dimension substitution is
+  /// not annotation-driven and still folds).
+  bool asanMode = false;
 #endif
   struct DimInfo {
     std::string periodName;
