@@ -1645,7 +1645,7 @@ TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
                           Bitcode.size());
     Store.registerPeriodArray("cell", "cfg", &Fixture.Pointer, 0);
   };
-  auto Compile = [&](std::string &Out) {
+  auto Compile = [&](std::string &Out, bool &Ok) {
     const ejit_dim_pair_t Dim{CellDim, 1};
     void *Fn = nullptr;
     uint32_t Bucket = 0;
@@ -1658,9 +1658,14 @@ TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
       Status = ejit_taskpool_compile_or_get(Func, &Dim, 1, &Fn, &Bucket);
       if (Status == EJIT_OK && Fn)
         break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    Ok = (Status == EJIT_OK && Fn);
+    // The worker's publish-time diagnostics may trail the slot becoming
+    // visible; give them a beat before the capture closes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Out = testing::internal::GetCapturedStdout();
-    if (Status == EJIT_OK && Fn)
+    if (Ok)
       ejit_taskpool_release_read(Bucket);
   };
 
@@ -1670,7 +1675,9 @@ TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
   ASSERT_EQ(ejit_init(nullptr), EJIT_OK);
   ASSERT_EQ(ejit_activate("cell", 1), EJIT_OK);
   std::string Plain;
-  Compile(Plain);
+  bool PlainOk = false;
+  Compile(Plain, PlainOk);
+  EXPECT_TRUE(PlainOk);
   EXPECT_NE(Plain.find("tier=1"), std::string::npos);
   EXPECT_NE(Plain.find("PGO Tier-1 published"), std::string::npos);
 
@@ -1680,7 +1687,9 @@ TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
   ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
   ASSERT_EQ(ejit_activate("cell", 1), EJIT_OK);
   std::string Asan;
-  Compile(Asan);
+  bool AsanOk = false;
+  Compile(Asan, AsanOk);
+  EXPECT_TRUE(AsanOk);
   EXPECT_NE(Asan.find("tier=0"), std::string::npos);
   EXPECT_EQ(Asan.find("tier=1"), std::string::npos);
   EXPECT_EQ(Asan.find("PGO Tier-1 published"), std::string::npos);
