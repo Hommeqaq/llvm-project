@@ -86,6 +86,12 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // may_const fields. It has no may_const marker of its own, but replacing
       // it here exposes a concrete address to IPSCCP and later StructFieldPass
       // rounds, including when the field access lives in a non-inlined helper.
+#ifdef EJIT_ASAN
+      // ASAN mode suppresses the annotation-driven root bake too: a baked
+      // root pointer would let later address folding bake the pointee
+      // fields, and the business computation must read the real memory.
+      if (!asanNoFoldLoads_)
+#endif
       if (Constant *C = tryReplacePeriodPointerBase(
               LI, gvPeriodMap_, registry_, DL)) {
 #ifdef EJIT_ASAN
@@ -105,6 +111,15 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
         continue;
 #ifdef EJIT_DIAG_ENABLE
       ++periodConstLoads;
+#endif
+#ifdef EJIT_ASAN
+      if (asanNoFoldLoads_)
+        // ASAN mode: the annotated load survives into the version, and the
+        // final drift walk captures it as an observation site with the
+        // compile-time value as its baseline. Everything below (the fold
+        // patterns and the fold-time capture) is annotation-truth-driven
+        // and stays unreachable; dimension substitution is not.
+        continue;
 #endif
 
       Value *PtrOp = LI->getPointerOperand();

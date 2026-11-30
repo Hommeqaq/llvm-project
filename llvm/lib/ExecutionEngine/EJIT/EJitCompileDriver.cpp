@@ -2276,7 +2276,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   if (CollectAsan && request && asan_) {
     ctx.asanCapture = &VerifyCapture;
   }
-  ctx.asanEntryChecks = config_.enableAsan;
+  ctx.asanMode = config_.enableAsan;
 #endif
   if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
     const std::string Reason = toString(std::move(Err));

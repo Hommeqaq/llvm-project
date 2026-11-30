@@ -599,13 +599,24 @@ void ejit_print_mayconst_ranking(void);
 /// only (EJIT_ERR_DISABLED otherwise).
 ejit_status_t ejit_asan_dump(void);
 
-/// Print a snapshot of the EJIT-ASAN entry-check rotation through the
-/// platform log: the claimed function-slot table, and one line per core
-/// that has ever served a check — its current slot (with function name),
-/// window progress, completed rotations, and checks served. Read-only,
-/// callable from any core at any time; cores that never served a check
-/// stay silent. Returns EJIT_ERR_DISABLED in builds without the feature.
+/// Print a snapshot of the EJIT-ASAN entry-scan scheduling through the
+/// platform log: the serving-switch state, the claimed function-slot table
+/// (one line per function with its aggregate scan count), and one line per
+/// core that has ever served a scan — its active slot (with function name),
+/// argument-rank rotation, skip progress, scan progress toward the handoff
+/// budget, completed sweeps, and scans served. Read-only, callable from any
+/// core at any time; cores that never served a scan stay silent. Returns
+/// EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_rotation_status(void);
+
+/// Enable or disable the entry-check serving without recompiling. The
+/// switch is OFF by default (also after ejit_init_asan): 1 starts the
+/// scans, 0 makes the gate serve nothing for every already-compiled stub
+/// (each instrumented call keeps only the irreducible gate call; evidence
+/// counters freeze), and serving resumes where it stopped. One shared
+/// switch for every core, settable from any core at any time. Returns
+/// EJIT_ERR_DISABLED in builds without the feature.
+ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
 
 /// Print the currently-active time-window instances through the platform log:
 /// for each registered period, every active (period, cell) is listed. Works
