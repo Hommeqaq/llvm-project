@@ -135,6 +135,10 @@ struct EJitAsanState {
   EJitAtomicU32 siteCounter; // Next monotonic site id (single writer).
   EJitAsanSite sites[EJIT_ASAN_MAX_SITES];
   EJitAsanSticky sticky[EJIT_ASAN_MAX_SITES];
+  // Serving switch: 0 = serve (the loader-zero default), 1 = the gate
+  // returns -1 for every call. Settable from any core; takes effect on the
+  // next call without recompiling anything.
+  EJitAtomicU32 entryChecksSuspended;
 };
 
 // The blob must be a real implicit-lifetime object: loader-zero-filled, no
@@ -173,6 +177,9 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName);
 // Monotonic running max of the slot's sub-window count; the gate snapshots
 // it when arming a window.
 void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound);
+
+// Flip the serving switch (EJitAsanState::entryChecksSuspended).
+void ejitAsanSetEntryChecksSuspended(bool Suspended);
 
 // Publish one emitted site and return its id. Fields must be fully known;
 // the id is what the emitted stub embeds. Kind selects the hook protocol

@@ -78,6 +78,14 @@ no scan, no stubs, and `ejit_asan_dump()` returns `EJIT_ERR_NOT_ACTIVE`.
 A build without the feature returns `EJIT_ERR_DISABLED` without
 initializing.
 
+`ejit_asan_set_entry_checks(0)` suspends the entry-check serving
+globally without recompiling: the gate serves nothing for every
+already-compiled stub, each instrumented call keeps only the
+irreducible gate call, and the evidence counters freeze until
+`ejit_asan_set_entry_checks(1)` resumes — the window continues where
+it stopped. Settable from any core at any time; the worker probe and
+the full-scope scan are not affected.
+
 Business code needs no new Clang flag — normal spec5 annotations
 (`ejit_entry`, `ejit_dim`, `ejit_bound_ptr`, `ejit_period_const`) suffice.
 
@@ -312,7 +320,8 @@ Link only `ejit_test/ejit_asan_sre_test.c` with normal spec5 build flags
 (board-only demo; not enrolled in `build.sh ALL_TESTS`). The EJIT-ASAN
 runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
 `ejit_init_asan`, `ejit_asan_rotation_status`,
-`__ejit_asan_gate`, `__ejit_asan_mismatch`) — verify the trimmed image
+`ejit_asan_set_entry_checks`, `__ejit_asan_gate`, `__ejit_asan_mismatch`)
+— verify the trimmed image
 still defines them (`nm -g board.elf | grep ejit_asan`). No new external
 symbols were added by the drift observer.
 

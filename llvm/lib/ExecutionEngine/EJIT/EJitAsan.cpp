@@ -94,6 +94,10 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
       break; // Lost the race to a writer that already raised the maximum.
 }
 
+void ejitAsanSetEntryChecksSuspended(bool Suspended) {
+  gEJitAsanState.entryChecksSuspended.storeRelaxed(Suspended ? 1u : 0u);
+}
+
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
                              StringRef Period, uint8_t Kind, uint8_t Tier,
                              uint8_t ArgNo, uint8_t Width, uint8_t FieldAlign,
@@ -139,6 +143,8 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 /// sub-window index to check (0..bound-1) or -1 when this core is not
 /// holding the window for the caller's slot.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
+  if (gEJitAsanState.entryChecksSuspended.loadRelaxed())
+    return -1;
   const uint32_t Core = EJitCoreId::current();
   if (Core >= EJIT_ASAN_MAX_CORES)
     return -1; // Safely degraded: this core never checks.

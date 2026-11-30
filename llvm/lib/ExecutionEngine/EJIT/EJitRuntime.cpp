@@ -1229,6 +1229,15 @@ ejit_status_t ejit_asan_dump(void) {
 #endif
 }
 
+ejit_status_t ejit_asan_set_entry_checks(uint8_t enable) {
+#ifdef EJIT_ASAN
+  ejitAsanSetEntryChecksSuspended(enable == 0);
+  return EJIT_OK;
+#else
+  return EJIT_ERR_DISABLED;
+#endif
+}
+
 ejit_status_t ejit_asan_rotation_status(void) {
 #ifdef EJIT_ASAN
   // Read-only snapshot of the shared rotation state, callable from any core

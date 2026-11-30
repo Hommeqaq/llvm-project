@@ -480,6 +480,23 @@ TEST(EJitAsan, GateBoundsSubWindowsByArmedSnapshot) {
   EJitCoreId::resetForTest();
 }
 
+TEST(EJitAsan, ServingSwitchSuspendsEveryGate) {
+  resetAsanBlob();
+  const uint32_t Slot = ejitAsanClaimSlot("probe");
+  EJitCoreId::setCurrentForTest(0);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  // Suspended: every slot serves nothing, the window state freezes.
+  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
+  for (unsigned I = 0; I < 3; ++I)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
+  // Resumed: the window continues where it stopped.
+  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
+  EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
+  EJitCoreId::resetForTest();
+}
+
 TEST(EJitAsan, MismatchHookFreezesFirstRecord) {
   resetAsanBlob();
   const uint32_t Slot = ejitAsanClaimSlot("probe");
