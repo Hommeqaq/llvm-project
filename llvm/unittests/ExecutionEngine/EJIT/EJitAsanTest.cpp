@@ -1390,6 +1390,7 @@ TEST(EJitAsan, EntryFocusGatesByDesignatedName) {
   // clears on null/empty.
   resetAsanBlob();
   EXPECT_EQ(ejit_asan_watch_function(""), EJIT_OK);
+  EXPECT_EQ(ejit_asan_watch_function(nullptr), EJIT_OK);
   std::string Long(kEJitAsanWatchNameCap, 'x');
   EXPECT_EQ(ejit_asan_watch_function(Long.c_str()), EJIT_ERR_INVALID_PARAM);
   auto MakeCtx = [&](SpecializationContext &Ctx, EJitAsanCapture &Cap) {
@@ -1512,6 +1513,8 @@ TEST(EJitAsan, EntryFocusCapsTheServedFields) {
   ASSERT_FALSE(verifyModule(*M, &errs()));
   // Every field folded and was captured; only the cap got published.
   ASSERT_EQ(Capture.entryFolds.size(), Fields);
+  // The dropped fold carries no site id (the merge backfill relies on it).
+  EXPECT_EQ(Capture.entryFolds.back().siteId, kEJitAsanNoSite);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), EJIT_ASAN_MAX_ENTRY_FIELDS);
   EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(),

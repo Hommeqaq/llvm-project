@@ -259,6 +259,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry focus narrowed fn=%s "
                       "served_arg=%u dropped_args=%u",
                       Ctx.fnName.c_str(), ServedArg, NarrowedArgs);
+  if (Published.empty())
+    // Everything own was narrowed or budget-skipped: a gate-only stub
+    // would charge the designated function for nothing.
+    return;
   if (FieldCapped)
     // One line per compile, mirroring the version-budget discipline.
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: field cap full (cap=%d) fn=%s "

@@ -456,8 +456,10 @@ ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
 /// EJIT_ASAN_MAX_ENTRY_FIELDS field sites per compile (overruns drop with
 /// a log). Affects subsequent compiles; already-compiled versions keep
 /// their stubs (their sites are boot-sticky). A null or empty name clears
-/// the designation (nothing serves). Callable from any core at any time; a
-/// name of 63 bytes or longer returns EJIT_ERR_INVALID_PARAM. Returns
+/// the designation (nothing serves). Callable from any core at any time
+/// (concurrent changes are last-writer-wins; one boot-time designation
+/// is the intended use); a name of 64 bytes or longer returns
+/// EJIT_ERR_INVALID_PARAM. Returns
 /// EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_watch_function(const char *name);
 

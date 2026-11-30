@@ -53,11 +53,19 @@ static_assert(EJIT_ASAN_MAX_CORES >= 1 && EJIT_ASAN_MAX_CORES <= 256,
 #ifndef EJIT_ASAN_MAX_SITES
 #define EJIT_ASAN_MAX_SITES 512
 #endif
+// Focus mode: max published entry-stub sites for the designated function's
+// served (lowest) bound argument per compile. Overrun drops the newest
+// folds with a log.
+#ifndef EJIT_ASAN_MAX_ENTRY_FIELDS
+#define EJIT_ASAN_MAX_ENTRY_FIELDS 64
+#endif
 static_assert(EJIT_ASAN_ROTATION_WINDOW >= 1, "rotation window must be >= 1");
 static_assert(EJIT_ASAN_ROTATION_WINDOW <= 0x10000000,
               "bound x rotation window must fit the uint32 countdown");
 static_assert(EJIT_ASAN_MAX_SLOTS >= 1, "slot capacity must be >= 1");
 static_assert(EJIT_ASAN_MAX_SITES >= 1, "site budget must be >= 1");
+static_assert(EJIT_ASAN_MAX_ENTRY_FIELDS >= 1,
+              "focus-mode field cap must be >= 1");
 
 namespace llvm {
 namespace ejit {
