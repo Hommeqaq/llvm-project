@@ -171,7 +171,9 @@ ejit_status_t ejit_init_pgo(const ejit_config_t *config);
 /// probe, the full-scope drift scan, and the bound_ptr entry stubs activate
 /// together for the boot (report-only; the shared-pool parts need the Async
 /// compile mode). Uses the same config layout as ejit_init(config) and forces
-/// the feature on; PGO stays off. A call on an already-initialized runtime
+/// the feature on; the mode has priority over online-PGO and the audit tier
+/// flow — no tier versions compile, even in builds with
+/// EJIT_SRE_PGO_BRANCH_AUDIT. A call on an already-initialized runtime
 /// is a silent no-op that enables nothing (the mode is fixed at the first
 /// init). A build without the feature returns EJIT_ERR_DISABLED without
 /// initializing.

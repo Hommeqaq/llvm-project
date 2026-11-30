@@ -65,8 +65,11 @@ ejit_init_asan(0);         // instead of ejit_init: probe + full-scope
 ```
 
 `ejit_init_asan()` takes the same config as `ejit_init` and forces the
-feature on for the boot (emitted stubs stay in their versions); PGO stays
-off — the ASAN test mode runs the plain pipeline. The shared-pool parts
+feature on for the boot (emitted stubs stay in their versions); the mode
+has priority over online-PGO and the profile-audit tier flow — every
+compile is a plain Baseline, no Instrumented version and no Tier-2
+recompile, even in builds with `EJIT_SRE_PGO_BRANCH_AUDIT` (whose audit
+default would otherwise arm the tier flow). The shared-pool parts
 (worker probe, full-scope scan) need the Async compile mode; with
 `EJIT_COMPILE_OFF` nothing activates. A call on an already-initialized
 runtime is a silent no-op that enables nothing. Under plain

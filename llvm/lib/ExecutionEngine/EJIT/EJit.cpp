@@ -330,8 +330,10 @@ EJit::EJit(const Config &config) : config_(config) {
         EJIT_DIAG("taskpool async init complete: worker running");
         // PGO and the default-off profile audit share the temporary
         // Instrumented-tier hit window. Audit-only mode publishes ordinary
-        // Baseline code after collecting the window.
-        if (config_.enablePgo || config_.enableProfileAudit) {
+        // Baseline code after collecting the window. ASAN mode has
+        // priority: it never arms the tier flow.
+        if ((config_.enablePgo || config_.enableProfileAudit) &&
+            !config_.enableAsan) {
           constexpr uint32_t kDefaultPgoThreshold = 64;
           compileDriver_->sharedTaskPool()->setPgoEnabled(
               true, kDefaultPgoThreshold);

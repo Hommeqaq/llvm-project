@@ -524,9 +524,13 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   // (Instrumented); a Tier-2 (PGOUse) recompile synthesizes the in-memory
   // profile from Tier-1's captured counters BEFORE loadBitcode (§5.3: PGOUse
   // consumes ctx.profileData during the JIT transform).
+  // ASAN mode has priority: it runs the plain Baseline pipeline even in
+  // audit builds (no Instrumented version, no Tier-2 recompile).
   const bool RunProfileStages =
-      config_.enablePgo ||
-      (config_.enableProfileAudit && config_.compileMode == CompileMode::Async);
+      (config_.enablePgo ||
+       (config_.enableProfileAudit &&
+        config_.compileMode == CompileMode::Async)) &&
+      !config_.enableAsan;
   if (RunProfileStages) {
     if (static_cast<CompileTier>(tier) == CompileTier::PGOUse) {
       ctx.tier = CompileTier::PGOUse;
