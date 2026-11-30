@@ -1566,8 +1566,13 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   EXPECT_NE(V0.find("instance=0/2 src=metadata"), std::string::npos);
   EXPECT_NE(V0.find("changes=0 samples=" + std::to_string(2 * PerDump)),
             std::string::npos);
+  // The folded instance joins the VERBOSE roster as a bare row: named and
+  // classified, no invented values (it is never sampled here).
+  EXPECT_NE(V0.find("instance=1/2 src=metadata kind=folded-covered\n"),
+            std::string::npos);
   // A value transfer on the un-folded instance reports a DRIFT row with
-  // the registered-object identity; the folded instance never does.
+  // the registered-object identity; the folded instance never does at
+  // INFO — its roster row carries no data at any level.
   __atomic_store_n(&Data[0][0], 9u, __ATOMIC_RELEASE);
   auto Drifted = Dump();
   EXPECT_NE(Drifted.find("instance=0/2 src=metadata"), std::string::npos);
@@ -1578,6 +1583,7 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   EXPECT_NE(Drifted.find("fullscope_changed=1"), std::string::npos);
   EXPECT_NE(Drifted.find(SamplesAfter(3)), std::string::npos);
   EXPECT_EQ(Drifted.find("instance=1/2"), std::string::npos);
+  EXPECT_EQ(Drifted.find("kind=folded-covered"), std::string::npos);
 
   ejit_set_log_level(EJIT_LOG_VERBOSE);
   testing::internal::CaptureStdout();

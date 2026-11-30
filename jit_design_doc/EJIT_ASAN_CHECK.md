@@ -215,7 +215,9 @@ second call while printing returns `EJIT_ERR_NOT_ACTIVE`.
 
 **DRIFT rows** (evidence, not faults). A changed site prints its core
 row at INFO plus a forensic detail line at VERBOSE; a never-changed
-site prints at VERBOSE only (the stats line carries the aggregate):
+site prints at VERBOSE only (the stats line carries the aggregate).
+A folded-covered site (an address some version's folded watch covers)
+prints a bare roster row at VERBOSE — named and classified, no values:
 
 ```text
 [EJIT-ASAN] DRIFT period=asan_cell fn=ejit_asan_bound_probe
@@ -229,12 +231,28 @@ site prints at VERBOSE only (the stats line carries the aggregate):
   changes=1 samples=40                                   <- full-scope scan
 [EJIT-ASAN] DRIFT-DETAIL object=gEJitAsanCells@0x82f40000 offset=0x8
   instance=0/2 first=0x17
+
+[EJIT-ASAN] DRIFT period=asan_cell object=gEJitAsanCells@0x82f40000
+  offset=0x4 instance=1/2 src=metadata kind=folded-covered
+                                                <- full-scope roster row
 ```
 
 `object=bound@<arg>` on a stub row names the family member that moved
 (or diverged); `instance=i/n` on a full-scope row pins the registered
 array instance. Offsets map to source members offline via DWARF on a
 `-g` image (`llvm-dwarfdump --name=<symbol> board.elf`).
+
+**The monitored roster.** A VERBOSE dump prints every registered
+annotated field — the roster for "which fields are we watching": a
+`kind=drift changes=0` row is stable, `changes>=1` is unstable,
+`kind=folded-covered` is watched by a version's folded check instead
+(the MISMATCH rows carry its evidence), and `samples=0` means the scan
+cursor has not reached the site yet. Stable = in the roster without a
+change row. Never in any row: fields rejected at enumeration
+(compile-time VERBOSE logs only), call-site-only bound_ptr objects
+(stub rows only, for the instrumenting version's lifetime), annotated
+globals in never-compiled modules, and fields the frontend excludes
+(volatile, union, bitfield).
 
 Stats line: `versions`, `staged`, `watches=<n>/<cap>` (FULL marker),
 `checked_active`, `checks`, `mismatch_samples`, `rate`, `recorded`,

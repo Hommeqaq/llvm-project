@@ -539,12 +539,23 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
 
   // Full-scope drift rows: registered annotated fields the worker samples
   // directly (src=metadata), one row per field instance. Same two-tier
-  // discipline as the stub rows; folded sites are skipped — the version
-  // watch rows report their addresses.
+  // discipline as the stub rows. Folded sites get a VERBOSE roster row so
+  // the monitored set prints in full — with no values: they are never
+  // sampled here, and the version watch rows carry their evidence
+  // (MISMATCH on divergence).
   for (size_t Fi = 0; Fi < fullSites_.size(); ++Fi) {
     const EJitAsanFullSite &FS = fullSites_[Fi];
-    if (FS.folded)
+    if (FS.folded) {
+      EJIT_DIAG_VERBOSE(
+          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "instance=%u/%u src=metadata kind=folded-covered",
+          FS.period.c_str(), FS.object.c_str(),
+          (unsigned long long)FS.base, (unsigned long long)FS.offset,
+          FS.instance, FS.instanceCount);
+      if (Yield)
+        Yield(YieldCtx, YieldDelayTicks);
       continue;
+    }
     if (FS.changes) {
       EJIT_DIAG_RAW(
           "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
