@@ -399,6 +399,8 @@ void resetAsanBlob() {
   // scalars and atomics only, so the byte-zeroing is the loader's own.
   std::memset(static_cast<void *>(&gEJitAsanState), 0,
               sizeof(gEJitAsanState));
+  // Focus mode needs a designation; every fixture compiles "probe".
+  ejitAsanSetWatchFunction("probe");
 }
 
 // LLJIT (the end-to-end test) needs the native target registered once per
@@ -1279,11 +1281,12 @@ TEST(EJitAsan, EmitsMergedStubForFoldedAndDriftFolds) {
   EXPECT_EQ(PlainVals, 1u);
 }
 
-TEST(EJitAsan, EmitsPerArgumentSubWindowsForMultipleBoundPointers) {
-  // The sub-rotation's product rule at the IR level: a function with TWO
-  // bound_ptr arguments gets one gate and one switch with two cases, and
-  // case K's check chain references ONLY the K-th bound argument (rank =
-  // ascending argument index) — sub 0 never touches the second pointer.
+TEST(EJitAsan, EntryFocusServesTheLowestBoundArgument) {
+  // Focus mode at the IR level: a function with TWO bound_ptr arguments
+  // captures both, but the stub serves only the LOWEST argument — one
+  // gate, one switch case, one hook site; the other argument's fold is
+  // dropped with a narrowing log. No call ever pays for more than one
+  // argument.
   resetAsanBlob();
   auto C = std::make_unique<LLVMContext>();
   SMDiagnostic Err;
@@ -1322,55 +1325,198 @@ TEST(EJitAsan, EmitsPerArgumentSubWindowsForMultipleBoundPointers) {
   EJitAsanCapture Capture;
   Ctx.asanCapture = &Capture;
 
+  auto Level = ejit_get_log_level();
+  ejit_set_log_level(EJIT_LOG_VERBOSE);
+  testing::internal::CaptureStdout();
   EJitOptimizer(Registry).runPipeline(*M, Ctx);
+  const std::string Log = testing::internal::GetCapturedStdout();
+  ejit_set_log_level(Level);
+
   ASSERT_FALSE(verifyModule(*M, &errs()));
+  // Both arguments' folds are captured; only the lowest is served.
   ASSERT_EQ(Capture.entryFolds.size(), 2u);
   EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
-  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 2u);
-  // Two distinct bound arguments published: two sub-windows.
-  EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 2u);
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 1u);
+  EXPECT_EQ(gEJitAsanState.slots[0].boundCount.loadRelaxed(), 1u);
+  EXPECT_NE(Log.find("entry focus narrowed fn=probe served_arg=1 "
+                     "dropped_args=1"),
+            std::string::npos);
 
   SwitchInst *Rot = nullptr;
   for (Instruction &I : instructions(M->getFunction("probe")))
     if (auto *Sw = dyn_cast<SwitchInst>(&I))
       Rot = Sw;
   ASSERT_NE(Rot, nullptr);
-  ASSERT_EQ(Rot->getNumCases(), 2u);
+  ASSERT_EQ(Rot->getNumCases(), 1u);
   Function *F = M->getFunction("probe");
-  // Walk each case's check chain (everything reachable before the switch
-  // default): every argument it touches must be exactly the K-th bound
-  // argument, and exactly one hook call lives in the chain.
+  // The single case's check chain (everything reachable before the switch
+  // default) touches exactly the lowest bound argument, with its one hook.
   BasicBlock *Cont = Rot->getDefaultDest();
-  for (unsigned Rank = 0; Rank < 2; ++Rank) {
-    auto Case = Rot->findCaseValue(
-        ConstantInt::get(Type::getInt32Ty(M->getContext()), Rank));
-    ASSERT_NE(Case, Rot->case_default());
-    std::set<const Argument *> Touched;
-    std::set<BasicBlock *> Seen;
-    SmallVector<BasicBlock *, 8> Work{Case->getCaseSuccessor()};
-    unsigned Hooks = 0;
-    while (!Work.empty()) {
-      BasicBlock *Cur = Work.pop_back_val();
-      if (!Seen.insert(Cur).second || Cur == Cont)
-        continue;
-      for (Instruction &I : *Cur) {
-        if (auto *Call = dyn_cast<CallInst>(&I))
-          if (Call->getCalledFunction() &&
-              Call->getCalledFunction()->getName() == "__ejit_asan_mismatch")
-            ++Hooks;
-        for (Value *Op : I.operands())
-          if (auto *A = dyn_cast<Argument>(Op->stripPointerCasts()))
-            if (A->getParent() == F)
-              Touched.insert(A);
-      }
-      Instruction *T = Cur->getTerminator();
-      for (unsigned S = 0; S < T->getNumSuccessors(); ++S)
-        Work.push_back(T->getSuccessor(S));
+  auto Case = Rot->findCaseValue(
+      ConstantInt::get(Type::getInt32Ty(M->getContext()), 0));
+  ASSERT_NE(Case, Rot->case_default());
+  std::set<const Argument *> Touched;
+  std::set<BasicBlock *> Seen;
+  SmallVector<BasicBlock *, 8> Work{Case->getCaseSuccessor()};
+  unsigned Hooks = 0;
+  while (!Work.empty()) {
+    BasicBlock *Cur = Work.pop_back_val();
+    if (!Seen.insert(Cur).second || Cur == Cont)
+      continue;
+    for (Instruction &I : *Cur) {
+      if (auto *Call = dyn_cast<CallInst>(&I))
+        if (Call->getCalledFunction() &&
+            Call->getCalledFunction()->getName() == "__ejit_asan_mismatch")
+          ++Hooks;
+      for (Value *Op : I.operands())
+        if (auto *A = dyn_cast<Argument>(Op->stripPointerCasts()))
+          if (A->getParent() == F)
+            Touched.insert(A);
     }
-    EXPECT_EQ(Hooks, 1u);
-    ASSERT_EQ(Touched.size(), 1u);
-    EXPECT_EQ((*Touched.begin())->getArgNo(), Rank == 0 ? 1u : 2u);
+    Instruction *T = Cur->getTerminator();
+    for (unsigned S = 0; S < T->getNumSuccessors(); ++S)
+      Work.push_back(T->getSuccessor(S));
   }
+  EXPECT_EQ(Hooks, 1u);
+  ASSERT_EQ(Touched.size(), 1u);
+  EXPECT_EQ((*Touched.begin())->getArgNo(), 1u);
+}
+
+TEST(EJitAsan, EntryFocusGatesByDesignatedName) {
+  // Only the designated function's compiles emit a stub. With no
+  // designation the capture stays worker-probe-only and every call
+  // carries zero entry-check cost; designating by name brings the stub
+  // back on the next compile. The public API rejects overlong names and
+  // clears on null/empty.
+  resetAsanBlob();
+  EXPECT_EQ(ejit_asan_watch_function(""), EJIT_OK);
+  std::string Long(kEJitAsanWatchNameCap, 'x');
+  EXPECT_EQ(ejit_asan_watch_function(Long.c_str()), EJIT_ERR_INVALID_PARAM);
+  auto MakeCtx = [&](SpecializationContext &Ctx, EJitAsanCapture &Cap) {
+    Ctx.fnName = "probe";
+    Ctx.dimensions.push_back({"cell", 1});
+    static uint32_t Buf[2] = {0xAABBCCDDu, 0};
+    Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Buf),
+                                 /*size=*/8, /*argIndex=*/1, /*instance=*/1});
+    Ctx.asanEntryChecks = true;
+    Ctx.asanCapture = &Cap;
+  };
+  PeriodArrayRegistry Registry;
+  {
+    auto C = std::make_unique<LLVMContext>();
+    SMDiagnostic Err;
+    auto M = parseAssemblyString(R"(
+      declare void @observe(i32)
+      define i32 @probe(i8 %cell, ptr %a) !ejit.metadata !0 {
+      entry:
+        %pa = getelementptr inbounds i8, ptr %a, i64 0
+        %va = load i32, ptr %pa, !ejit.period_const !7
+        ret i32 %va
+      }
+      !0 = !{!1, !2, !3}
+      !1 = !{!"ejit_entry"}
+      !2 = !{!"ejit_dim", !"cell", i32 0}
+      !3 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !4}
+      !4 = !{i64 0, i64 4}
+      !7 = !{}
+    )",
+                                 Err, *C);
+    ASSERT_TRUE(M);
+    SpecializationContext Ctx;
+    EJitAsanCapture Cap;
+    MakeCtx(Ctx, Cap);
+    EJitOptimizer(Registry).runPipeline(*M, Ctx);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 0u);
+    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 0u);
+    EXPECT_EQ(gEJitAsanState.slotsUsed.loadRelaxed(), 0u);
+  }
+  {
+    EXPECT_EQ(ejit_asan_watch_function("probe"), EJIT_OK);
+    auto C = std::make_unique<LLVMContext>();
+    SMDiagnostic Err;
+    auto M = parseAssemblyString(R"(
+      declare void @observe(i32)
+      define i32 @probe(i8 %cell, ptr %a) !ejit.metadata !0 {
+      entry:
+        %pa = getelementptr inbounds i8, ptr %a, i64 0
+        %va = load i32, ptr %pa, !ejit.period_const !7
+        ret i32 %va
+      }
+      !0 = !{!1, !2, !3}
+      !1 = !{!"ejit_entry"}
+      !2 = !{!"ejit_dim", !"cell", i32 0}
+      !3 = !{!"ejit_bound_ptr", !"cell", i32 1, i64 8, !4}
+      !4 = !{i64 0, i64 4}
+      !7 = !{}
+    )",
+                                 Err, *C);
+    ASSERT_TRUE(M);
+    SpecializationContext Ctx;
+    EJitAsanCapture Cap;
+    MakeCtx(Ctx, Cap);
+    EJitOptimizer(Registry).runPipeline(*M, Ctx);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
+    EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), 1u);
+  }
+}
+
+TEST(EJitAsan, EntryFocusCapsTheServedFields) {
+  // The served argument's published sites cap at
+  // EJIT_ASAN_MAX_ENTRY_FIELDS; the overrun drops the newest folds with a
+  // log, mirroring the site-budget discipline.
+  resetAsanBlob();
+  const unsigned Fields = EJIT_ASAN_MAX_ENTRY_FIELDS + 1;
+  static uint8_t Buf[(EJIT_ASAN_MAX_ENTRY_FIELDS + 1) * 4];
+  std::string Body, Chain;
+  for (unsigned I = 0; I < Fields; ++I) {
+    Body += "  %p" + std::to_string(I) +
+            " = getelementptr inbounds i8, ptr %b, i64 " +
+            std::to_string(I * 4) + "\n" + "  %v" + std::to_string(I) +
+            " = load i32, ptr %p" + std::to_string(I) +
+            ", !ejit.period_const !7\n";
+    Chain += (I == 0 ? std::string("  %s0 = add i32 0, %v0\n")
+                     : "  %s" + std::to_string(I) + " = add i32 %s" +
+                           std::to_string(I - 1) + ", %v" +
+                           std::to_string(I) + "\n");
+  }
+  const std::string IR =
+      std::string("define i32 @probe(i8 %cell, ptr %b) !ejit.metadata !0 {\n"
+                  "entry:\n") +
+      Body + Chain + "  ret i32 %s" + std::to_string(Fields - 1) + "\n}\n" +
+      "!0 = !{!1, !2, !3}\n"
+      "!1 = !{!\"ejit_entry\"}\n"
+      "!2 = !{!\"ejit_dim\", !\"cell\", i32 0}\n" +
+      std::string("!3 = !{!\"ejit_bound_ptr\", !\"cell\", i32 1, i64 ") +
+      std::to_string(Fields * 4) + ", !4}\n" +
+      std::string("!4 = !{i64 0, i64 ") + std::to_string(Fields * 4) + "}\n" +
+      "!7 = !{}\n";
+  auto C = std::make_unique<LLVMContext>();
+  SMDiagnostic Err;
+  auto M = parseAssemblyString(IR, Err, *C);
+  ASSERT_TRUE(M);
+  PeriodArrayRegistry Registry;
+  SpecializationContext Ctx;
+  Ctx.fnName = "probe";
+  Ctx.dimensions.push_back({"cell", 1});
+  Ctx.boundPointers.push_back({Buf, Fields * 4, /*argIndex=*/1, /*instance=*/1});
+  Ctx.asanEntryChecks = true;
+  EJitAsanCapture Capture;
+  Ctx.asanCapture = &Capture;
+
+  testing::internal::CaptureStdout();
+  EJitOptimizer(Registry).runPipeline(*M, Ctx);
+  const std::string Log = testing::internal::GetCapturedStdout();
+
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+  // Every field folded and was captured; only the cap got published.
+  ASSERT_EQ(Capture.entryFolds.size(), Fields);
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 1u);
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_mismatch"), EJIT_ASAN_MAX_ENTRY_FIELDS);
+  EXPECT_EQ(gEJitAsanState.slots[0].activeSites.loadRelaxed(),
+            EJIT_ASAN_MAX_ENTRY_FIELDS);
+  EXPECT_NE(Log.find("field cap full"), std::string::npos);
 }
 
 TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {

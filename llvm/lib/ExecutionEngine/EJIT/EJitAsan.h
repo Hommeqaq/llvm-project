@@ -55,6 +55,13 @@ namespace llvm::ejit {
 #define EJIT_ASAN_MAX_FULLSITES 4096
 #endif
 
+// Focus mode: max published entry-stub sites for the designated function's
+// served (lowest) bound argument per compile. Overrun drops the newest
+// folds with a log.
+#ifndef EJIT_ASAN_MAX_ENTRY_FIELDS
+#define EJIT_ASAN_MAX_ENTRY_FIELDS 64
+#endif
+
 class EJitSharedTaskPool;
 
 struct EJitAsanWatch {

@@ -128,6 +128,9 @@ struct EJitAsanSticky {
   EJitAtomicU64 lastSeen;     // Drift baseline, seeded at publish.
 };
 
+// Capacity of the single-function focus name buffer.
+constexpr uint32_t kEJitAsanWatchNameCap = 64;
+
 struct EJitAsanState {
   EJitAsanCell cells[EJIT_ASAN_MAX_CORES];
   EJitAsanSlot slots[EJIT_ASAN_MAX_SLOTS];
@@ -139,6 +142,11 @@ struct EJitAsanState {
   // returns -1 for every call. Settable from any core; takes effect on the
   // next call without recompiling anything.
   EJitAtomicU32 entryChecksSuspended;
+  // Single-function focus: the entry-stub emitter matches the compiling
+  // function against this name; len 0 = nothing designated, no stubs.
+  // Written name-then-length (release); read length (acquire) then bytes.
+  EJitAtomicU32 watchNameLen;
+  char watchName[kEJitAsanWatchNameCap];
 };
 
 // The blob must be a real implicit-lifetime object: loader-zero-filled, no
@@ -180,6 +188,15 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound);
 
 // Flip the serving switch (EJitAsanState::entryChecksSuspended).
 void ejitAsanSetEntryChecksSuspended(bool Suspended);
+
+// Designate the single function the entry stubs serve (focus mode); an
+// empty name clears the designation. The public API rejects overlong
+// names; this internal setter truncates instead.
+void ejitAsanSetWatchFunction(StringRef FunctionName);
+
+// True when FunctionName is the designated focus target (false when
+// nothing is designated).
+bool ejitAsanWatchMatches(StringRef FunctionName);
 
 // Publish one emitted site and return its id. Fields must be fully known;
 // the id is what the emitted stub embeds. Kind selects the hook protocol

@@ -449,6 +449,18 @@ ejit_status_t ejit_asan_rotation_status(void);
 /// time. Returns EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
 
+/// Designate the single function the entry checks serve (focus mode):
+/// only compiles of the designated function emit an entry stub — every
+/// other function's calls carry zero EJIT-ASAN cost. Within it, only the
+/// LOWEST-numbered bound_ptr argument is checked, capped at
+/// EJIT_ASAN_MAX_ENTRY_FIELDS field sites per compile (overruns drop with
+/// a log). Affects subsequent compiles; already-compiled versions keep
+/// their stubs (their sites are boot-sticky). A null or empty name clears
+/// the designation (nothing serves). Callable from any core at any time; a
+/// name of 63 bytes or longer returns EJIT_ERR_INVALID_PARAM. Returns
+/// EJIT_ERR_DISABLED in builds without the feature.
+ejit_status_t ejit_asan_watch_function(const char *name);
+
 /// Print the currently-active time-window instances through the platform log:
 /// for each registered period, every active (period, cell) is listed. Works
 /// across builds (queries the same isActive() path the JIT gate uses: the

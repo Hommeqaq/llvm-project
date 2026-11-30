@@ -98,6 +98,21 @@ void ejitAsanSetEntryChecksSuspended(bool Suspended) {
   gEJitAsanState.entryChecksSuspended.storeRelaxed(Suspended ? 1u : 0u);
 }
 
+void ejitAsanSetWatchFunction(StringRef FunctionName) {
+  const size_t N = FunctionName.size() < kEJitAsanWatchNameCap
+                       ? FunctionName.size()
+                       : kEJitAsanWatchNameCap - 1;
+  for (size_t I = 0; I < N; ++I)
+    gEJitAsanState.watchName[I] = FunctionName[I];
+  gEJitAsanState.watchNameLen.storeRelease(static_cast<uint32_t>(N));
+}
+
+bool ejitAsanWatchMatches(StringRef FunctionName) {
+  const uint32_t N = gEJitAsanState.watchNameLen.loadAcquire();
+  return N != 0 && FunctionName.size() == N &&
+         FunctionName == StringRef(gEJitAsanState.watchName, N);
+}
+
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
                              StringRef Period, uint8_t Kind, uint8_t Tier,
                              uint8_t ArgNo, uint8_t Width, uint8_t FieldAlign,

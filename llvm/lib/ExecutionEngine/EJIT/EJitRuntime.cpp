@@ -1238,6 +1238,21 @@ ejit_status_t ejit_asan_set_entry_checks(uint8_t enable) {
 #endif
 }
 
+ejit_status_t ejit_asan_watch_function(const char *name) {
+#ifdef EJIT_ASAN
+  const StringRef Fn(name ? name : "");
+  if (Fn.size() >= kEJitAsanWatchNameCap) {
+    EJIT_DIAG("watch_function rejected: name too long (cap=%u)",
+              kEJitAsanWatchNameCap - 1);
+    return EJIT_ERR_INVALID_PARAM;
+  }
+  ejitAsanSetWatchFunction(Fn);
+  return EJIT_OK;
+#else
+  return EJIT_ERR_DISABLED;
+#endif
+}
+
 ejit_status_t ejit_asan_rotation_status(void) {
 #ifdef EJIT_ASAN
   // Read-only snapshot of the shared rotation state, callable from any core

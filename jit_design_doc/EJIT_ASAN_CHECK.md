@@ -54,6 +54,7 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: per-core rotation cell capacity (in [1, 256]; cores above it never check) |
 | `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget (folded + drift share it); monotonic per boot, overrun drops the NEWEST capture with a log |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
+| `EJIT_ASAN_MAX_ENTRY_FIELDS` | 64 | entry stub: focus-mode field-site cap for the designated function's served argument per compile; overrun drops the newest folds with a log |
 
 The aarch64_be preset pins all of the above. The build knob compiles the
 feature in; USE is a single runtime opt-in — all three parts (worker
@@ -61,7 +62,9 @@ probe, full-scope drift scan, entry stubs) activate together:
 
 ```c
 ejit_init_asan(0);         // instead of ejit_init: probe + full-scope
-                           // scan + entry stubs, all for the boot
+                           // scan + entry checks, all for the boot
+ejit_asan_watch_function("dlsch_decode");
+                           // the only function carrying an entry stub
 ```
 
 `ejit_init_asan()` takes the same config as `ejit_init` and forces the
@@ -107,17 +110,26 @@ unsupported-index-domain`).
 
 ## Entry stub and drift observer
 
-**Emission.** At worker compile, bound folds with a fully constant offset
+**Emission (focus mode).** The entry checks serve ONE designated
+function at a time: `ejit_asan_watch_function(name)` is the only thing
+that gets a stub — every other function's calls carry zero EJIT-ASAN
+cost. Within it, only the LOWEST-numbered bound_ptr argument is
+checked, capped at `EJIT_ASAN_MAX_ENTRY_FIELDS` field sites per compile
+(overruns drop the newest folds with a log). Designation affects
+subsequent compiles; already-compiled versions keep their stubs (their
+sites are boot-sticky). An empty name clears the designation.
+
+At worker compile, bound folds with a fully constant offset
 (`modulus == 1`) are recorded — folded ones from the substitution, drift
 ones from the final-module walk below. When the mode is enabled, the very
 END of the optimization pipeline — after the last StructFieldPass run
-and after the audit snapshot — emits at the specialized function's entry
+and after the audit snapshot — emits at the designated function's entry
 one merged stub:
 
 ```text
 head:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
-        switch %sub, label %cont [ i32 0, label %check0 ... ]
-checkK: the K-th bound argument (ascending rank):
+        switch %sub, label %cont [ i32 0, label %check0 ]
+check0: the served (lowest) bound argument:
         folded fields: load through the CURRENT bound argument, compare
                        with the baked constant; mismatch -> hook -> rejoin
         drift fields:  load (Acquire when the source load was atomic),
@@ -129,20 +141,15 @@ The stub resolves `__ejit_asan_gate`/`__ejit_asan_mismatch` through the
 same absolute-symbol path as the value-profiling hooks (registered by
 `ejit_init`; same-image/same-VA cross-core precondition).
 
-**Sub-rotation.** One gate call per instrumented entry; each activated
-call checks exactly ONE bound argument of the active function (product
-rule: a function may mark several bound_ptrs, but no call pays for more
-than one). The gate returns the sub-window index or -1; the window spans
-`bound x EJIT_ASAN_ROTATION_WINDOW` matching calls, where `bound` is the
-slot's registered sub-window count (the distinct bound arguments its
-stubs ever instrumented — a monotonic max written by the emitter). The
-armed window SNAPSHOTS the count: a version registering more arguments
-affects the next arming on any core; a stale stub whose rank set shrank
-falls through the switch default and checks nothing. At most one
-function slot is active per core; each core rotates independently; v1
-has no dead-slot skip and no tick backstop (a resting rotation is
-visible via `ejit_asan_rotation_status()`); cores beyond
-`EJIT_ASAN_MAX_CORES` are safely degraded.
+**Rotation.** One gate call per instrumented entry (the designated
+function only); the window spans `EJIT_ASAN_ROTATION_WINDOW` calls —
+the served argument count is always 1, so the sub-window machinery
+degenerates to a single case. At most one function slot is active per
+core; each core rotates independently; v1 has no dead-slot skip and no
+tick backstop (a resting rotation is visible via
+`ejit_asan_rotation_status()`); cores beyond `EJIT_ASAN_MAX_CORES` are
+safely degraded. `ejit_asan_set_entry_checks(0)` suspends the serving
+globally for every already-compiled stub (see Configure and enable).
 
 **The drift walk.** At both final-code exits, before stub emission (the
 stub's own check loads match the metadata-free bound-field fallback and
@@ -288,8 +295,10 @@ is next"; the per-slot lines are audit depth and print at VERBOSE only:
 Folded-check coverage: scalar integer/pointer folds with a registered
 source, constant offsets, one fully enumerable unsigned remainder
 (residues <= 16), pointer roots double-checked, bound exemplars probed
-at their frozen snapshot address; bound folds with a constant offset
-additionally checked at the entry against the current argument.
+at their frozen snapshot address; the DESIGNATED function's bound folds
+with a constant offset additionally checked at the entry against the
+current argument (lowest bound argument only, capped at
+`EJIT_ASAN_MAX_ENTRY_FIELDS`).
 
 Drift coverage: bound-anchored unfolded annotated loads with a constant
 offset (widths 1/8/16/32/64) are observed by the stub; every annotated
@@ -320,13 +329,15 @@ Link only `ejit_test/ejit_asan_sre_test.c` with normal spec5 build flags
 (board-only demo; not enrolled in `build.sh ALL_TESTS`). The EJIT-ASAN
 runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
 `ejit_init_asan`, `ejit_asan_rotation_status`,
-`ejit_asan_set_entry_checks`, `__ejit_asan_gate`, `__ejit_asan_mismatch`)
+`ejit_asan_set_entry_checks`, `ejit_asan_watch_function`,
+`__ejit_asan_gate`, `__ejit_asan_mismatch`)
 — verify the trimmed image
 still defines them (`nm -g board.elf | grep ejit_asan`). No new external
 symbols were added by the drift observer.
 
 1. Core 6: `test_ejit_asan_start` — initializes with the entry mode
-   (`ejit_init_asan`; PGO off).
+   (`ejit_init_asan`; PGO off) and designates the bound probe
+   (`ejit_asan_watch_function`).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
    global probe's compile; full coverage of the demo folds).
 3. Core 6: `ejit_asan_dump` — stats line shows full probe coverage, zero

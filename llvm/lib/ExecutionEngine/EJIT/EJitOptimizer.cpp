@@ -185,12 +185,11 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
 #ifdef EJIT_ASAN
 /// Emit the EJIT-ASAN entry stub (see EJIT_ASAN_CHECK.md for the shape) at
 /// the very end of runPipeline, after the last StructFieldPass run and the
-/// audit snapshot, so no later pass can re-fold the check loads. One
-/// activated call checks exactly ONE bound argument (rank K = K-th distinct
-/// bound argument, ascending): folded fields compare their baked constant,
-/// drift fields report the observed value through the hook; everything
-/// rejoins — report-only. An out-of-range sub falls through the switch
-/// default and checks nothing.
+/// audit snapshot, so no later pass can re-fold the check loads. Focus
+/// mode: only the DESIGNATED function gets a stub, and within it only its
+/// lowest bound argument with at most EJIT_ASAN_MAX_ENTRY_FIELDS sites —
+/// folded fields compare their baked constant, drift fields report the
+/// observed value through the hook; everything rejoins — report-only.
 static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   EJitAsanCapture *Cap = Ctx.asanCapture;
   if (!Cap || Cap->entryFolds.empty())
@@ -198,6 +197,12 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   Function *F = M.getFunction(Ctx.fnName);
   if (!F || F->isDeclaration())
     return;
+  if (!ejitAsanWatchMatches(Ctx.fnName)) {
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry focus: fn=%s not designated, "
+                      "no stub",
+                      Ctx.fnName.c_str());
+    return;
+  }
   // A fold captured from another function's formals belongs to THAT
   // function's argument list; only the entry's own folds are emittable.
   unsigned Foreign = 0;
@@ -210,19 +215,33 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry stub skipped %u fold(s) owned by "
                       "other module functions fn=%s",
                       Foreign, Ctx.fnName.c_str());
+  // Focus mode serves the lowest own bound argument only, capped at
+  // EJIT_ASAN_MAX_ENTRY_FIELDS of its published sites.
+  uint8_t ServedArg = 0xFF;
+  for (const EJitAsanEntryFold &EF : Cap->entryFolds)
+    if (EF.function == Ctx.fnName && EF.argNo < F->arg_size() &&
+        EF.argNo < ServedArg)
+      ServedArg = EF.argNo;
   const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
   if (Slot == kEJitAsanNoSlot) {
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
               EJIT_ASAN_MAX_SLOTS, Ctx.fnName.c_str());
     return;
   }
-  // Rank = distinct bound arguments with at least one published site,
-  // ascending; a budget-skipped fold contributes no rank.
   SmallVector<EJitAsanEntryFold *, 8> Published;
-  unsigned BudgetSkipped = 0;
+  unsigned NarrowedArgs = 0, FieldCapped = 0, BudgetSkipped = 0;
+  unsigned ServedCount = 0;
   for (EJitAsanEntryFold &EF : Cap->entryFolds) {
     if (EF.function != Ctx.fnName || EF.argNo >= F->arg_size())
       continue; // Counted and logged above.
+    if (EF.argNo != ServedArg) {
+      ++NarrowedArgs;
+      continue;
+    }
+    if (ServedCount >= EJIT_ASAN_MAX_ENTRY_FIELDS) {
+      ++FieldCapped;
+      continue;
+    }
     const uint8_t Kind = EF.folded ? kEJitAsanKindFolded : kEJitAsanKindDrift;
     const uint32_t Site =
         ejitAsanPublishSite(Slot, Ctx.fnName, EF.period, Kind,
@@ -232,9 +251,19 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
       ++BudgetSkipped;
       continue;
     }
+    ++ServedCount;
     EF.siteId = Site;
     Published.push_back(&EF);
   }
+  if (NarrowedArgs)
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry focus narrowed fn=%s "
+                      "served_arg=%u dropped_args=%u",
+                      Ctx.fnName.c_str(), ServedArg, NarrowedArgs);
+  if (FieldCapped)
+    // One line per compile, mirroring the version-budget discipline.
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: field cap full (cap=%d) fn=%s "
+              "folds=%u",
+              EJIT_ASAN_MAX_ENTRY_FIELDS, Ctx.fnName.c_str(), FieldCapped);
   if (BudgetSkipped)
     // One line per compile, mirroring the version-budget discipline — this
     // capture's remaining folds stay worker-probe-only.
