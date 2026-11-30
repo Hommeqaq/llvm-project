@@ -564,7 +564,12 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
   sharedPool_.setRepresentativeSharingEnabled(repGroups_ != nullptr);
   sharedPool_.setPeriodConstRankingCallback(&sharedPeriodConstRankingThunk, this);
 #ifdef EJIT_ASAN
-  sharedPool_.setAsanCallbacks(
+  // Use gate: the build knob compiles the feature in; only ejit_init_asan
+  // registers the ASAN compile/scan callbacks (worker probe slices, the
+  // full-scope scan, and the synchronous dump ride this registration).
+  // Without them the pool compiles through the plain thunk and stays inert.
+  if (config_.enableAsan)
+    sharedPool_.setAsanCallbacks(
       [](void *Ctx, const EJitCompileRequest &Req, void **Fn) {
         auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
         *Fn = Driver->compileNow(Req, /*CollectAsan=*/true);
@@ -700,7 +705,8 @@ bool EJitCompileDriver::sharedOwnerElected(void *ctx) {
   if (!Driver->ensureJitEngine())
     return false;
 #ifdef EJIT_ASAN
-  Driver->asan_ = std::make_unique<EJitAsan>();
+  if (Driver->config_.enableAsan)
+    Driver->asan_ = std::make_unique<EJitAsan>();
 #endif
   return true;
 }
@@ -2270,7 +2276,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   if (CollectAsan && request && asan_) {
     ctx.asanCapture = &VerifyCapture;
   }
-  ctx.asanEntryChecks = config_.enableAsanEntryChecks;
+  ctx.asanEntryChecks = config_.enableAsan;
 #endif
   if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
     const std::string Reason = toString(std::move(Err));
@@ -2302,9 +2308,13 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   // (Instrumented); a Tier-2 (PGOUse) recompile synthesizes the in-memory
   // profile from Tier-1's captured counters BEFORE loadBitcode (§5.3: PGOUse
   // consumes ctx.profileData during the JIT transform).
+  // ASAN mode has priority: it runs the plain Baseline pipeline even in
+  // audit builds (no Instrumented version, no Tier-2 recompile).
   const bool RunProfileStages =
-      config_.enablePgo ||
-      (config_.enableProfileAudit && config_.compileMode == CompileMode::Async);
+      (config_.enablePgo ||
+       (config_.enableProfileAudit &&
+        config_.compileMode == CompileMode::Async)) &&
+      !config_.enableAsan;
   // Representative sharing state this compile may consume. Filled by the
   // PGOUse profile selection below and used by the shared physical-code step
   // after the engine/context checks.

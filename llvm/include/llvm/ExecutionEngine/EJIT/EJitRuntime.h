@@ -206,6 +206,17 @@ void ejit_print_fold_snapshot_diff(const char *name, uint32_t start, uint32_t li
 void ejit_print_fold_snapshot_values(const char *name, uint32_t start,
                                      uint32_t limit);
 
+/// Initialize with EJIT-ASAN in use (see EJIT_ASAN_CHECK.md): the worker
+/// probe, the full-scope drift scan, and the bound_ptr entry stubs activate
+/// together for the boot (report-only; the shared-pool parts need the Async
+/// compile mode). Uses the same config layout as ejit_init(config) and forces
+/// the feature on; the mode has priority over online-PGO and the audit tier
+/// flow — no tier versions compile, even in builds with
+/// EJIT_SRE_PGO_BRANCH_AUDIT. A call on an already-initialized runtime
+/// is a silent no-op that enables nothing (the mode is fixed at the first
+/// init). A build without the feature returns EJIT_ERR_DISABLED without
+/// initializing.
+ejit_status_t ejit_init_asan(const ejit_config_t *config);
 void ejit_shutdown(void);
 
 // Symbol registration for bare-metal (no dlsym)
@@ -587,15 +598,6 @@ void ejit_print_mayconst_ranking(void);
 /// core or while another report is still printing. Builds with EJIT_ASAN
 /// only (EJIT_ERR_DISABLED otherwise).
 ejit_status_t ejit_asan_dump(void);
-
-/// Opt into EJIT-ASAN entry instrumentation BEFORE ejit_init: after this
-/// call, every worker compile of a function whose bound_ptr parameters
-/// produced period_const folds emits an entry stub that re-checks the folded
-/// fields through the actual argument pointer of each call (report-only;
-/// see EJIT_ASAN_CHECK.md). MUST be called before ejit_init — a call after
-/// init logs an error and returns EJIT_ERR_INVALID_PARAM, a call in a build
-/// without the feature returns EJIT_ERR_DISABLED. Irreversible for the boot.
-ejit_status_t ejit_enable_asan_mode(void);
 
 /// Print a snapshot of the EJIT-ASAN entry-check rotation through the
 /// platform log: the claimed function-slot table, and one line per core

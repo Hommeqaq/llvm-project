@@ -8,6 +8,12 @@
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 #include "llvm/ADT/APInt.h"
 
+#ifdef EJIT_ASAN
+namespace llvm::ejit {
+struct EJitAsanCapture;
+}
+#endif
+
 namespace llvm::ejit::fieldfold {
 bool isStaticPeriodRoot(const GlobalVariable &GV, const GVPeriodInfo &Info);
 
@@ -137,17 +143,13 @@ void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               const EJitFreeDimAssumptions &Assumed);
 
 #ifdef EJIT_ASAN
-namespace llvm::ejit {
-struct EJitAsanCapture;
-}
-void captureAsan(llvm::ejit::EJitAsanCapture &Capture, LoadInst &LI,
-                 Constant *Frozen, FoldSource Source, bool Absolute,
+void captureAsan(EJitAsanCapture &Capture, LoadInst &LI, Constant *Frozen,
+                 FoldSource Source, bool Absolute,
                  const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
                  const DataLayout &DL, const EJitFreeDimAssumptions &Assumed);
-void captureBoundAsan(llvm::ejit::EJitAsanCapture &Capture, LoadInst &LI,
+void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
                       Constant *Frozen, const uint8_t *Data, uint32_t DataSize,
-                      StringRef PeriodName,
-                      const AssumedArgMap &BoundArguments,
+                      StringRef PeriodName, const AssumedArgMap &BoundArguments,
                       const DataLayout &DL,
                       const EJitFreeDimAssumptions &Assumed);
 #endif

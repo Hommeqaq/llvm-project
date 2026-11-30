@@ -11,6 +11,8 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 
+namespace llvm::ejit {
+
 struct EJitAsanCapture;
 
 /// PASS6: JIT-time specialization pass. Scans the module for load instructions

@@ -118,7 +118,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 #endif
       Constant *C = tryReplacePeriodAbsoluteAddress(
           LI, F, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
-          freeDimAssumptions_, Observed);
+          freeDimAssumptions_, /*Witness=*/nullptr, Observed);
 #ifdef EJIT_ASAN
       const bool Absolute = C != nullptr;
 #endif
@@ -204,7 +204,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
                                 : tryReplacePeriodAbsoluteAddress(
                                       LI, F, gvPeriodMap_, periodConstFieldMap_,
                                       registry_, DL, freeDimAssumptions_,
-                                      Observed);
+                                      /*Witness=*/nullptr, Observed);
 #ifdef EJIT_ASAN
     const bool Absolute = C != nullptr;
     // PHI-witness exports: the fold's source and the PHI binding the

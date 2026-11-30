@@ -55,18 +55,28 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget (folded + drift share it); monotonic per boot, overrun drops the NEWEST capture with a log |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
 
-The aarch64_be preset pins all of the above. The worker probe and the
-full-scope drift scan need no runtime opt-in; the entry stub does:
+The aarch64_be preset pins all of the above. The build knob compiles the
+feature in; USE is a single runtime opt-in — all three parts (worker
+probe, full-scope drift scan, entry stubs) activate together:
 
 ```c
-ejit_enable_asan_mode();   // BEFORE ejit_init; every later worker compile
-                           // of a function with bound folds emits the stub
+ejit_init_asan(0);         // instead of ejit_init: probe + full-scope
+                           // scan + entry stubs, all for the boot
 ```
 
-`ejit_enable_asan_mode()` must be called before `ejit_init`: after init it
-logs an error and returns `EJIT_ERR_INVALID_PARAM`; without the feature it
-returns `EJIT_ERR_DISABLED`. It is irreversible for the boot: emitted
-stubs stay in their versions.
+`ejit_init_asan()` takes the same config as `ejit_init` and forces the
+feature on for the boot (emitted stubs stay in their versions); the mode
+has priority over online-PGO and the profile-audit tier flow — every
+compile is a plain Baseline, no Instrumented version and no Tier-2
+recompile, even in builds with `EJIT_SRE_PGO_BRANCH_AUDIT` (whose audit
+default would otherwise arm the tier flow). The shared-pool parts
+(worker probe, full-scope scan) need the Async compile mode; with
+`EJIT_COMPILE_OFF` nothing activates. A call on an already-initialized
+runtime is a silent no-op that enables nothing. Under plain
+`ejit_init()` the feature stays compiled-in but inert: no probe slices,
+no scan, no stubs, and `ejit_asan_dump()` returns `EJIT_ERR_NOT_ACTIVE`.
+A build without the feature returns `EJIT_ERR_DISABLED` without
+initializing.
 
 Business code needs no new Clang flag — normal spec5 annotations
 (`ejit_entry`, `ejit_dim`, `ejit_bound_ptr`, `ejit_period_const`) suffice.
@@ -205,7 +215,9 @@ second call while printing returns `EJIT_ERR_NOT_ACTIVE`.
 
 **DRIFT rows** (evidence, not faults). A changed site prints its core
 row at INFO plus a forensic detail line at VERBOSE; a never-changed
-site prints at VERBOSE only (the stats line carries the aggregate):
+site prints at VERBOSE only (the stats line carries the aggregate).
+A folded-covered site (an address some version's folded watch covers)
+prints a bare roster row at VERBOSE — named and classified, no values:
 
 ```text
 [EJIT-ASAN] DRIFT period=asan_cell fn=ejit_asan_bound_probe
@@ -219,12 +231,28 @@ site prints at VERBOSE only (the stats line carries the aggregate):
   changes=1 samples=40                                   <- full-scope scan
 [EJIT-ASAN] DRIFT-DETAIL object=gEJitAsanCells@0x82f40000 offset=0x8
   instance=0/2 first=0x17
+
+[EJIT-ASAN] DRIFT period=asan_cell object=gEJitAsanCells@0x82f40000
+  offset=0x4 instance=1/2 src=metadata kind=folded-covered
+                                                <- full-scope roster row
 ```
 
 `object=bound@<arg>` on a stub row names the family member that moved
 (or diverged); `instance=i/n` on a full-scope row pins the registered
 array instance. Offsets map to source members offline via DWARF on a
 `-g` image (`llvm-dwarfdump --name=<symbol> board.elf`).
+
+**The monitored roster.** A VERBOSE dump prints every registered
+annotated field — the roster for "which fields are we watching": a
+`kind=drift changes=0` row is stable, `changes>=1` is unstable,
+`kind=folded-covered` is watched by a version's folded check instead
+(the MISMATCH rows carry its evidence), and `samples=0` means the scan
+cursor has not reached the site yet. Stable = in the roster without a
+change row. Never in any row: fields rejected at enumeration
+(compile-time VERBOSE logs only), call-site-only bound_ptr objects
+(stub rows only, for the instrumenting version's lifetime), annotated
+globals in never-compiled modules, and fields the frontend excludes
+(volatile, union, bitfield).
 
 Stats line: `versions`, `staged`, `watches=<n>/<cap>` (FULL marker),
 `checked_active`, `checks`, `mismatch_samples`, `rate`, `recorded`,
@@ -283,13 +311,13 @@ the business computes with.
 Link only `ejit_test/ejit_asan_sre_test.c` with normal spec5 build flags
 (board-only demo; not enrolled in `build.sh ALL_TESTS`). The EJIT-ASAN
 runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
-`ejit_enable_asan_mode`, `ejit_asan_rotation_status`,
+`ejit_init_asan`, `ejit_asan_rotation_status`,
 `__ejit_asan_gate`, `__ejit_asan_mismatch`) — verify the trimmed image
 still defines them (`nm -g board.elf | grep ejit_asan`). No new external
 symbols were added by the drift observer.
 
-1. Core 6: `test_ejit_asan_start` — enables the entry mode (before
-   `ejit_init`) and initializes.
+1. Core 6: `test_ejit_asan_start` — initializes with the entry mode
+   (`ejit_init_asan`; PGO off).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
    global probe's compile; full coverage of the demo folds).
 3. Core 6: `ejit_asan_dump` — stats line shows full probe coverage, zero

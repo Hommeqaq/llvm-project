@@ -2374,8 +2374,8 @@ Constant *tryReplacePhiWitness(
     LoadInst *LI, const GVPeriodMap &Globals, const PeriodConstOffsetMap &Fields,
     PeriodArrayRegistry &Registry, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed,
-    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source = nullptr,
-    EJitFreeDimAssumptions *EffAssumed = nullptr) {
+    const StringMap<uint8_t> *LocalPeriods, FoldSource *Source,
+    EJitFreeDimAssumptions *EffAssumed) {
   if (!LI->isSimple() || !LI->getType()->isIntegerTy() ||
       LI->getType()->getIntegerBitWidth() > 64)
     return nullptr;
@@ -2426,7 +2426,7 @@ Constant *tryReplacePhiWitness(
     FoldSource WitnessSource;
     Constant *C = tryReplacePeriodAbsoluteAddress(
         LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected,
-        Source ? &WitnessSource : nullptr);
+        /*Witness=*/nullptr, Source ? &WitnessSource : nullptr);
     if (C && Source)
       *Source = WitnessSource;
     if (!C && GV && Global != Globals.end()) {
@@ -2561,8 +2561,6 @@ void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
                  const DataLayout &DL,
                  const EJitFreeDimAssumptions &Assumed) {
   auto It = Periods.find(Source.global);
-  if (It != Periods.end() && It->second.periodName != Capture.period)
-    return;
 
   auto Uncovered = [&](const char *Reason) {
     ++Capture.uncovered;
@@ -2786,8 +2784,99 @@ static unsigned annotatedFieldWidth(Type *Ty, uint64_t ByteOffset,
   return 0;
 }
 
-void EJitStructFieldPass::captureDriftSites(const Module &M,
-                                            EJitAsanCapture &Capture) const {
+#endif
+
+void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
+                              PeriodArrayRegistry &reg, const DataLayout &DL,
+                              const EJitFreeDimAssumptions &Assumed) {
+  Value *Ptr = LI->getPointerOperand();
+  const GlobalVariable *GV = findRootGV(Ptr);
+  if (!GV) {
+    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: no-root-gv");
+    return;
+  }
+  auto it = gvMap.find(GV);
+  if (it == gvMap.end()) {
+    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: gv-not-in-map gv=%s",
+                      GV->getName().str().c_str());
+    return;
+  }
+  if (!resolveBase(GV, it->second, reg)) {
+    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: base-unresolved gv=%s",
+                      GV->getName().str().c_str());
+    return;
+  }
+  bool UsedAssumption = false;
+  auto Off = accumulateFullOffset(DL, Ptr, Assumed, &UsedAssumption);
+  if (!Off) {
+    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: non-const-offset gv=%s",
+                      GV->getName().str().c_str());
+    return;
+  }
+  // Must mirror tryReplaceDirectGEP's guard, and must be tested BEFORE falling
+  // through: accumulateFullOffset succeeds for a witness-derived address (it
+  // returns the wrapped offset), so without this the rejection would be
+  // reported as unsupported-type and send a reader looking at the load's type
+  // instead of at the ejit_free_dim annotation that caused it.
+  if (UsedAssumption && !offsetFitsInObject(GV, *Off, LI->getType(), DL)) {
+    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: witness-out-of-bounds "
+                      "gv=%s off=%llu",
+                      GV->getName().str().c_str(),
+                      static_cast<unsigned long long>(*Off));
+    return;
+  }
+  EJIT_DIAG_VERBOSE("  period_const load NOT replaced: unsupported-type gv=%s",
+                    GV->getName().str().c_str());
+}
+#endif
+
+// Dimension identities are evaluator facts, never substitutions in live IR.
+
+Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
+                                       uint64_t Offset, Type *Ty,
+                                       const DataLayout &DL) {
+  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 128) &&
+      !Ty->isFloatTy() && !Ty->isDoubleTy() &&
+      !(Ty->isPointerTy() && Ty->getPointerAddressSpace() == 0 &&
+        DL.getPointerSize(0) == sizeof(uintptr_t) &&
+        !DL.isNonIntegralAddressSpace(0)))
+    return nullptr;
+  const unsigned Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
+  if (Bytes > 8) {
+    if (!Data || Offset > Size || Bytes > Size - Offset)
+      return nullptr;
+    const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
+    if (Offset > UINTPTR_MAX - Base ||
+        Bytes - 1 > UINTPTR_MAX - (Base + Offset))
+      return nullptr;
+    APInt Bits(Bytes * 8, 0);
+    for (unsigned I = 0; I != Bytes; ++I) {
+      const unsigned Shift = (DL.isLittleEndian() ? I : Bytes - 1 - I) * 8;
+      Bits |= APInt(Bytes * 8, Data[Offset + I]).shl(Shift);
+    }
+    return ConstantInt::get(Ty, Bits.zextOrTrunc(Ty->getIntegerBitWidth()));
+  }
+  uint64_t Bits;
+  if (!llvm::ejit::detail::readPreservedScalar(Data, Size, Offset, Bytes,
+                                               DL.isLittleEndian(), Bits))
+    return nullptr;
+  if (Ty->isIntegerTy())
+    return ConstantInt::get(Ty, APInt(Ty->getIntegerBitWidth(), Bits));
+  if (Ty->isPointerTy())
+    return ConstantExpr::getIntToPtr(
+        ConstantInt::get(IntegerType::get(Ty->getContext(), Bytes * 8), Bits),
+        Ty);
+  const fltSemantics &Semantics =
+      Ty->isFloatTy() ? APFloat::IEEEsingle() : APFloat::IEEEdouble();
+  return ConstantFP::get(Ty->getContext(),
+                         APFloat(Semantics, APInt(Bytes * 8, Bits)));
+}
+
+} // namespace llvm::ejit::fieldfold
+
+#ifdef EJIT_ASAN
+void llvm::ejit::EJitStructFieldPass::captureDriftSites(
+    const Module &M, EJitAsanCapture &Capture) const {
   assert(mapsBuilt_ && "initFromModule() must precede the drift walk");
   const DataLayout &DL = M.getDataLayout();
   auto Uncovered = [&](const char *Reason, const Instruction &I) {
@@ -3001,94 +3090,6 @@ void EJitStructFieldPass::captureDriftSites(const Module &M,
   }
 }
 #endif
-
-void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
-                              PeriodArrayRegistry &reg, const DataLayout &DL,
-                              const EJitFreeDimAssumptions &Assumed) {
-  Value *Ptr = LI->getPointerOperand();
-  const GlobalVariable *GV = findRootGV(Ptr);
-  if (!GV) {
-    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: no-root-gv");
-    return;
-  }
-  auto it = gvMap.find(GV);
-  if (it == gvMap.end()) {
-    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: gv-not-in-map gv=%s",
-                      GV->getName().str().c_str());
-    return;
-  }
-  if (!resolveBase(GV, it->second, reg)) {
-    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: base-unresolved gv=%s",
-                      GV->getName().str().c_str());
-    return;
-  }
-  bool UsedAssumption = false;
-  auto Off = accumulateFullOffset(DL, Ptr, Assumed, &UsedAssumption);
-  if (!Off) {
-    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: non-const-offset gv=%s",
-                      GV->getName().str().c_str());
-    return;
-  }
-  // Must mirror tryReplaceDirectGEP's guard, and must be tested BEFORE falling
-  // through: accumulateFullOffset succeeds for a witness-derived address (it
-  // returns the wrapped offset), so without this the rejection would be
-  // reported as unsupported-type and send a reader looking at the load's type
-  // instead of at the ejit_free_dim annotation that caused it.
-  if (UsedAssumption && !offsetFitsInObject(GV, *Off, LI->getType(), DL)) {
-    EJIT_DIAG_VERBOSE("  period_const load NOT replaced: witness-out-of-bounds "
-                      "gv=%s off=%llu",
-                      GV->getName().str().c_str(),
-                      static_cast<unsigned long long>(*Off));
-    return;
-  }
-  EJIT_DIAG_VERBOSE("  period_const load NOT replaced: unsupported-type gv=%s",
-                    GV->getName().str().c_str());
-}
-#endif
-
-// Dimension identities are evaluator facts, never substitutions in live IR.
-
-Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
-                                       uint64_t Offset, Type *Ty,
-                                       const DataLayout &DL) {
-  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 128) &&
-      !Ty->isFloatTy() && !Ty->isDoubleTy() &&
-      !(Ty->isPointerTy() && Ty->getPointerAddressSpace() == 0 &&
-        DL.getPointerSize(0) == sizeof(uintptr_t) &&
-        !DL.isNonIntegralAddressSpace(0)))
-    return nullptr;
-  const unsigned Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
-  if (Bytes > 8) {
-    if (!Data || Offset > Size || Bytes > Size - Offset)
-      return nullptr;
-    const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
-    if (Offset > UINTPTR_MAX - Base ||
-        Bytes - 1 > UINTPTR_MAX - (Base + Offset))
-      return nullptr;
-    APInt Bits(Bytes * 8, 0);
-    for (unsigned I = 0; I != Bytes; ++I) {
-      const unsigned Shift = (DL.isLittleEndian() ? I : Bytes - 1 - I) * 8;
-      Bits |= APInt(Bytes * 8, Data[Offset + I]).shl(Shift);
-    }
-    return ConstantInt::get(Ty, Bits.zextOrTrunc(Ty->getIntegerBitWidth()));
-  }
-  uint64_t Bits;
-  if (!llvm::ejit::detail::readPreservedScalar(Data, Size, Offset, Bytes,
-                                               DL.isLittleEndian(), Bits))
-    return nullptr;
-  if (Ty->isIntegerTy())
-    return ConstantInt::get(Ty, APInt(Ty->getIntegerBitWidth(), Bits));
-  if (Ty->isPointerTy())
-    return ConstantExpr::getIntToPtr(
-        ConstantInt::get(IntegerType::get(Ty->getContext(), Bytes * 8), Bits),
-        Ty);
-  const fltSemantics &Semantics =
-      Ty->isFloatTy() ? APFloat::IEEEsingle() : APFloat::IEEEdouble();
-  return ConstantFP::get(Ty->getContext(),
-                         APFloat(Semantics, APInt(Bytes * 8, Bits)));
-}
-
-} // namespace llvm::ejit::fieldfold
 
 void EJitFieldFoldSupport::tagFrozenSites(Module &M) {
   // Number input loads BEFORE specialization. Never match by the order in
