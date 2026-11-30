@@ -1,35 +1,30 @@
-# EJIT-ASAN: live substitution and annotation checking
+# EJIT-ASAN: annotation-truthfulness evidence with business immunity
 
-EJIT-ASAN checks, at runtime, that the constants the JIT baked into
-specialized code still hold — and that the fields whose values it was
-told to trust really are trustworthy. It is a read-only diagnostic:
-nothing gates on it and no specialized code is diverted — evidence is
-recorded and reported, the call always continues with its baked values
-(folded checks) or its real values (drift observations).
+EJIT-ASAN makes the ASAN-mode boot a measurement instrument for the spec5
+annotations — and, since v4, an immunized one: the specialized versions it
+compiles are **annotation-blind** (no annotation-driven value is ever
+baked), so a wrong annotation can no longer corrupt business results.
+The feature observes, never gates: evidence is recorded and reported,
+and the business computation always runs on the real, loaded values.
 
 It has three complementary parts:
 
 - **The worker probe** re-reads, on the shared worker's idle rounds, the
-  shared-RAM locations whose values the fold actually baked, comparing
-  them against the constants in the JIT code. It watches the
-  compile-time snapshot of every fold — including the exemplar pointee
-  of a bound_ptr fold — but it can only ever see the addresses captured
-  at compile time.
-- **The entry stub** answers the question the probe structurally cannot:
-  whether the pointer a call passes *now* still honors the bound_ptr
-  promise. A `bound_ptr` parameter is a promise that certain
+  compile-time snapshot addresses of folded watches. In ASAN mode
+  nothing folds, so this tier goes quiet (its machinery stays for the
+  dormant folded protocol; the full-scope scan below is the worker-side
+  evidence).
+- **The entry stub** observes the annotated fields reached through a
+  `bound_ptr` argument: a `bound_ptr` parameter is a promise that certain
   period_const members are CONSISTENT across every pointer the product
-  may pass for the specialization's lifetime — different pointers, same
-  folded fields, no recompile on pointer change. Only the entry of the
+  may pass for the specialization's lifetime. Only the entry of the
   specialized function can see the current pointer, so the stub loads
-  the folded fields through the ACTUAL argument and compares them with
-  the baked constants on a rotating sample of calls.
-- **The drift observer** (the gen-2 extension) watches the unfolded
-  half: annotated fields that SURVIVED the specialization — their
-  annotation claims "constant within the window", yet nothing ever
-  verified the claim. The same merged entry stub observes the ones
-  reached through a bound_ptr argument; the worker's full-scope scan
-  samples every annotated field of every registered object,
+  the annotated fields through the ACTUAL argument and reports the value
+  it saw. Every function with its own bound records gets a stub.
+- **The drift observer** watches the annotated fields the version kept
+  real (which, under no-fold, is all of them): the merged entry stub
+  observes the bound-anchored ones; the worker's full-scope scan samples
+  every annotated field of every registered object,
   compile-independent and version-independent. A value that moves is
   not a fault — it is evidence the annotation does not hold.
 
@@ -49,130 +44,136 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_YIELD_EVERY` | 8 | worker-probe: in-slice yield cadence |
 | `EJIT_ASAN_MAX_WATCHES` | 81920 | worker-probe: global watch budget; overrun trims the NEWEST capture |
 | `EJIT_ASAN_MAX_VERSIONS` | 1024 | worker-probe: simultaneous tracked-version budget |
-| `EJIT_ASAN_ROTATION_WINDOW` | 128 | entry stub: calls per bound-argument sub-window before the gate advances |
+| `EJIT_ASAN_SCAN_INTERVAL` | 16 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
+| `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
 | `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: per-core rotation cell capacity (in [1, 256]; cores above it never check) |
-| `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget (folded + drift share it); monotonic per boot, overrun drops the NEWEST capture with a log |
+| `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
-| `EJIT_ASAN_MAX_ENTRY_FIELDS` | 64 | entry stub: focus-mode field-site cap for the designated function's served argument per compile; overrun drops the newest folds with a log |
 
 The aarch64_be preset pins all of the above. The build knob compiles the
-feature in; USE is a single runtime opt-in — all three parts (worker
-probe, full-scope drift scan, entry stubs) activate together:
+feature in; USE is a runtime opt-in in two steps:
 
 ```c
-ejit_init_asan(0);         // instead of ejit_init: probe + full-scope
-                           // scan + entry checks, all for the boot
-ejit_asan_watch_function("dlsch_decode");
-                           // the only function carrying an entry stub
+ejit_init_asan(0);                     // instead of ejit_init: the mode
+ejit_asan_set_entry_checks(1);         // the switch is OFF by default
 ```
 
 `ejit_init_asan()` takes the same config as `ejit_init` and forces the
-feature on for the boot (emitted stubs stay in their versions); the mode
-has priority over online-PGO and the profile-audit tier flow — every
-compile is a plain Baseline, no Instrumented version and no Tier-2
-recompile, even in builds with `EJIT_SRE_PGO_BRANCH_AUDIT` (whose audit
-default would otherwise arm the tier flow). The shared-pool parts
-(worker probe, full-scope scan) need the Async compile mode; with
-`EJIT_COMPILE_OFF` nothing activates. A call on an already-initialized
-runtime is a silent no-op that enables nothing. Under plain
-`ejit_init()` the feature stays compiled-in but inert: no probe slices,
-no scan, no stubs, and `ejit_asan_dump()` returns `EJIT_ERR_NOT_ACTIVE`.
-A build without the feature returns `EJIT_ERR_DISABLED` without
-initializing.
+mode on for the boot. The mode has priority over online-PGO and the
+profile-audit tier flow — every compile is a plain Baseline, no
+Instrumented version and no Tier-2 recompile, even in builds with
+`EJIT_SRE_PGO_BRANCH_AUDIT` (whose audit default would otherwise arm the
+tier flow). The shared-pool parts (worker probe, full-scope scan) need
+the Async compile mode; with `EJIT_COMPILE_OFF` nothing activates. A call
+on an already-initialized runtime is a silent no-op that enables
+nothing. Under plain `ejit_init()` the feature stays compiled-in but
+inert: no probe slices, no scan, no stubs, and `ejit_asan_dump()`
+returns `EJIT_ERR_NOT_ACTIVE`. A build without the feature returns
+`EJIT_ERR_DISABLED` without initializing.
 
-`ejit_asan_set_entry_checks(0)` suspends the entry-check serving
-globally without recompiling: the gate serves nothing for every
-already-compiled stub, each instrumented call keeps only the
-irreducible gate call, and the evidence counters freeze until
-`ejit_asan_set_entry_checks(1)` resumes — the window continues where
-it stopped. Settable from any core at any time; the worker probe and
-the full-scope scan are not affected.
+`ejit_asan_set_entry_checks(1)` is required to start the entry scans —
+the serving switch is OFF by default, also after `ejit_init_asan`. The
+switch is one shared flag for every core; settable from any core at any
+time. `ejit_asan_set_entry_checks(0)` stops the serving globally without
+recompiling: the gate serves nothing for every already-compiled stub,
+each instrumented call keeps only the irreducible gate call, and the
+evidence counters freeze until the switch flips again — the schedule
+resumes exactly where it stopped. The worker probe and the full-scope
+scan are not affected.
 
 Business code needs no new Clang flag — normal spec5 annotations
 (`ejit_entry`, `ejit_dim`, `ejit_bound_ptr`, `ejit_period_const`) suffice.
 
 ## Worker probe
 
-Unchanged from gen-1: one bounded probe slice every
-`EJIT_ASAN_IDLE_TICKS` idle rounds; a mismatching probe only bumps the
-location's sticky record (the first mismatch freezes the seen value;
-later mismatches only grow saturating counters); normal scanning never
-prints. Every fold the capture could not watch counts into `uncovered`;
-dropped or trimmed captures log at compile time (`capture DROPPED` /
-`capture TRIMMED`, plus `capture DROPPED: site budget full` /
-`full-scope site budget full` for the two site budgets).
+One bounded probe slice every `EJIT_ASAN_IDLE_TICKS` idle rounds; a
+mismatching probe only bumps the location's sticky record (the first
+mismatch freezes the seen value; later mismatches only grow saturating
+counters); normal scanning never prints. Every fold the capture could
+not watch counts into `uncovered`; dropped or trimmed captures log at
+compile time (`capture DROPPED` / `capture TRIMMED`, plus
+`capture DROPPED: site budget full` / `full-scope site budget full` for
+the two site budgets).
 
-The gen-1 capture bug is fixed here: the domain walk now propagates
-`AllowArgs` through GEP chains, so constant-offset bound folds capture
-(was: every nonzero-offset bound fold landed `uncovered:
-unsupported-index-domain`).
+In ASAN mode no fold ever happens, so this tier starts with an empty
+watch table and stays quiet — it is the machinery of the dormant folded
+protocol (kept for the day a mode variant folds again) and the carrier
+of the full-scope scan slice below.
 
 ## Entry stub and drift observer
 
-**Emission (focus mode).** The entry checks serve ONE designated
-function at a time: `ejit_asan_watch_function(name)` is the only thing
-that gets a stub — every other function's calls carry zero EJIT-ASAN
-cost. Within it, only the LOWEST-numbered bound_ptr argument is
-checked, capped at `EJIT_ASAN_MAX_ENTRY_FIELDS` field sites per compile
-(overruns drop the newest folds with a log). Designation affects
-subsequent compiles; already-compiled versions keep their stubs (their
-sites are boot-sticky). An empty name clears the designation.
-
-At worker compile, bound folds with a fully constant offset
-(`modulus == 1`) are recorded — folded ones from the substitution, drift
-ones from the final-module walk below. When the mode is enabled, the very
-END of the optimization pipeline — after the last StructFieldPass run
-and after the audit snapshot — emits at the designated function's entry
-one merged stub:
+**Emission.** Every function whose capture holds bound records of its
+OWN arguments gets a stub — there is no designation and no field cap
+(the only budget is the boot-wide site table). At worker compile, the
+final-module drift walk records the function's surviving annotated
+bound loads (all of them, under no-fold) with the value the compile
+observed as their baseline. At the very END of the optimization pipeline
+— after the last StructFieldPass run and after the audit snapshot — the
+emitter splits the function's entry block and emits one merged stub:
 
 ```text
 head:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
         switch %sub, label %cont [ i32 0, label %check0 ]
-check0: the served (lowest) bound argument:
-        folded fields: load through the CURRENT bound argument, compare
-                       with the baked constant; mismatch -> hook -> rejoin
-        drift fields:  load (Acquire when the source load was atomic),
-                       report the value through the hook, rejoin
+                                        [ i32 1, label %check1 ] ...
+checkK: the Kth bound argument's records:
+        load the field (Acquire when the source load was atomic),
+        report the value through the hook, rejoin
 cont:   <original body>
 ```
 
-The stub resolves `__ejit_asan_gate`/`__ejit_asan_mismatch` through the
-same absolute-symbol path as the value-profiling hooks (registered by
+A scan of rank K checks ONE bound argument — ALL of its records — and
+the ranks rotate across consecutive scans. The stub resolves
+`__ejit_asan_gate`/`__ejit_asan_mismatch` through the same
+absolute-symbol path as the value-profiling hooks (registered by
 `ejit_init`; same-image/same-VA cross-core precondition).
 
-**Rotation.** One gate call per instrumented entry (the designated
-function only); the window spans `EJIT_ASAN_ROTATION_WINDOW` calls —
-the served argument count is always 1, so the sub-window machinery
-degenerates to a single case. At most one function slot is active per
-core; each core rotates independently; v1 has no dead-slot skip and no
-tick backstop (a resting rotation is visible via
-`ejit_asan_rotation_status()`); cores beyond `EJIT_ASAN_MAX_CORES` are
-safely degraded. `ejit_asan_set_entry_checks(0)` suspends the serving
-globally for every already-compiled stub (see Configure and enable).
+**Rotation.** Each core runs its own serial schedule. A core arms the
+CALLING function's live slot on its first call, scans immediately, then
+skips `EJIT_ASAN_SCAN_INTERVAL` calls between two scans; after
+`EJIT_ASAN_SCANS_PER_FUNCTION` scans of the active function it hands
+the core to the next live slot, cyclically, and the next function's
+first call scans immediately again. The per-scan rank rotation uses the
+argument count snapshotted at arming; a later compile that raises a
+slot's count takes effect at that core's next arming of the slot. Dead
+slots (claimed but never registered) are never armed and are skipped at
+handoff — a deliberate deviation from v1's "no dead-slot skip": a
+completion-driven handoff that lands on a dead slot would wait forever
+for scans that can never happen. Cores beyond `EJIT_ASAN_MAX_CORES`
+are safely degraded. One wedge remains by design: a core whose armed
+function stops being called never hands off (no timeout; disable
+freezes rather than disarms) — a stuck `rotation core=N` line is a
+scheduling observation, not a gate bug. `ejit_asan_set_entry_checks(0)`
+suspends the serving globally for every already-compiled stub.
 
 **The drift walk.** At both final-code exits, before stub emission (the
-stub's own check loads match the metadata-free bound-field fallback and
-must not be re-recorded), a fresh pass instance walks the final module:
+stub's own observation loads match the metadata-free bound-field
+fallback and must not be re-recorded), a fresh pass instance walks the
+final module:
 
 - A **bound-anchored surviving load** with a constant offset inside a
   listed bound field becomes a drift site: the stub observes the field
-  through the current argument on every activated call, and the value
-  the compile saw is published as its baseline. Clang cannot attach
+  through the current argument on every scan, and the value the compile
+  saw is published as its baseline. Clang cannot attach
   `!ejit.period_const` to an atomic load — an annotated field read with
   atomic semantics (`__atomic_load_n` in source) therefore reaches the
   final module unmarked; the walk recognizes it through the bound
   metadata's field ranges, the same authority the substitution fallback
-  trusts. Residue-driven survivors (`modulus > 1`) get no site in v1.
+  trusts. Residue-driven survivors (`modulus > 1`) get no site (see
+  Coverage).
 - **Global-anchored survivors** cannot be observed at an entry (only
   bound arguments are visible there); they count into `drift_uncovered`
   with a reason — the replacement-failure taxonomy (`no-root-gv`,
   `gv-not-in-map`, `base-unresolved`, `non-const-offset`,
   `witness-out-of-bounds`, `unsupported-type`, `atomic`) plus
-  `offset-not-in-field-metadata`, the annotation-consistency smell of a
-  marker on a field the GV's own metadata does not list. Volatile
-  annotated loads stay out entirely (an observation load of our own
-  would change the access pattern the program promised).
+  `offset-not-in-field-metadata`, and, in ASAN mode, the systematic
+  `fold-suppressed-asan`: a recognized, foldable load the mode kept
+  real on purpose (the field itself stays covered by the full-scope
+  watch). Expect a nonzero `drift_uncovered` in every clean ASAN-mode
+  compile — it is mode noise, not an annotation smell; the VERBOSE
+  reason line tells the two apart. Volatile annotated loads stay out
+  entirely (an observation load of our own would change the access
+  pattern the program promised).
 - **Full-scope enumeration**: every registered object's annotated fields
   (GV metadata, including nested struct members and expanded array
   slots; unions and bitfields are excluded at the frontend) are
@@ -185,29 +186,30 @@ must not be re-recorded), a fresh pass instance walks the final module:
 **Hook dispatch.** The mismatch hook keeps its historical name and
 signature; the site's kind dispatches the protocol:
 
-- A **folded** site records a MISMATCH: the first divergence freezes the
-  seen value and the argument pointer (the family member that broke the
-  promise); later mismatches only grow a saturating count.
-- A **drift** site records an OBSERVATION: every activated call counts a
-  sample; a value that differs from the last-seen baseline transfers
-  `lastSeen` (a bounded 4-round CAS — under extreme multi-core flutter
-  the retry gives up and under-counts rather than spins, a documented
+- A **drift** site records an OBSERVATION: every scan counts a sample;
+  a value that differs from the last-seen baseline transfers `lastSeen`
+  (a bounded 4-round CAS — under extreme multi-core flutter the retry
+  gives up and under-counts rather than spins, a documented
   approximation) and counts one change; the first changed value and the
   diverging call's pointer freeze through the same CAS-elected single
   writer. An A→B→A flip entirely between two observations is physically
   invisible at any sampling rate.
+- A **folded** site (the dormant protocol: unreachable while ASAN mode
+  suppresses folds, kept compiled in as a safety net in case a future
+  mode variant folds again) would record a MISMATCH: the first
+  divergence against the baked constant freezes the seen value and the
+  argument pointer; later mismatches only grow a saturating count.
 
 **The full-scope scan.** The worker merges every compile's enumeration
 into one boot-lifetime table, deduplicated by instance address — it is
 independent of versions on purpose: retiring a version and resetting
 these counters would destroy exactly the long-run evidence the tier
 exists to collect. Each scan slice runs a second cursor over the table
-with its own step budget: folded-marked sites (an address some
-version's folded watch already covered — back-marked at merge, sticky
-through retirement, a documented blind spot) are skipped; the rest are
-sampled with value transfers recorded. At the default 32 steps per ~5 s
-slice a full 4096-site round takes ~11 minutes — the cadence scales
-inversely with the annotated-field count.
+with its own step budget. In ASAN mode nothing is folded, so nothing is
+folded-covered: every enumerated instance is sampled directly
+(`fullscope_folded` stays 0). At the default 32 steps per ~5 s slice a
+full 4096-site round takes ~11 minutes — the cadence scales inversely
+with the annotated-field count.
 
 ## Output model
 
@@ -216,28 +218,14 @@ context (owner/worker core only): one scan slice, one row per recorded
 location, then the stats line, each paced with fixed 20-tick yields; a
 second call while printing returns `EJIT_ERR_NOT_ACTIVE`.
 
-**MISMATCH rows** (folded checks — faults; all fields at INFO):
-
-```text
-[EJIT-ASAN] MISMATCH tier=0 gen=1 dims=... period=asan_cell fn=ejit_asan_probe
-  object=gEJitAsanCells@0x82f40000 offset=0x14 src=arg1 residue=4/5 kind=value
-  expected=0x7 first=0x11 count=7/7 rate=100.0%          <- worker probe
-
-[EJIT-ASAN] MISMATCH tier=0 gen=3 period=asan_cell fn=ejit_asan_bound_probe
-  object=bound@0x82f50020 offset=0x0 src=bound1 kind=entry
-  expected=0x7 first=0x9 count=12                        <- entry stub
-```
-
-**DRIFT rows** (evidence, not faults). A changed site prints its core
-row at INFO plus a forensic detail line at VERBOSE; a never-changed
-site prints at VERBOSE only (the stats line carries the aggregate).
-A folded-covered site (an address some version's folded watch covers)
-prints a bare roster row at VERBOSE — named and classified, no values:
+**DRIFT rows** (the evidence of ASAN mode). A changed site prints its
+core row at INFO plus a forensic detail line at VERBOSE; a never-changed
+site prints at VERBOSE only (the stats line carries the aggregate):
 
 ```text
 [EJIT-ASAN] DRIFT period=asan_cell fn=ejit_asan_bound_probe
   object=bound@0x82f50020 offset=0x4 src=bound1 kind=drift initial=0x0
-  last=0x3 changes=1 samples=512                       <- entry stub
+  last=0x3 changes=1 samples=30                        <- entry stub
 [EJIT-ASAN] DRIFT-DETAIL fn=ejit_asan_bound_probe offset=0x4 first=0x3
   tier=0 gen=3
 
@@ -246,82 +234,95 @@ prints a bare roster row at VERBOSE — named and classified, no values:
   changes=1 samples=40                                   <- full-scope scan
 [EJIT-ASAN] DRIFT-DETAIL object=gEJitAsanCells@0x82f40000 offset=0x8
   instance=0/2 first=0x17
-
-[EJIT-ASAN] DRIFT period=asan_cell object=gEJitAsanCells@0x82f40000
-  offset=0x4 instance=1/2 src=metadata kind=folded-covered
-                                                <- full-scope roster row
 ```
 
-`object=bound@<arg>` on a stub row names the family member that moved
-(or diverged); `instance=i/n` on a full-scope row pins the registered
-array instance. Offsets map to source members offline via DWARF on a
-`-g` image (`llvm-dwarfdump --name=<symbol> board.elf`).
+`object=bound@<arg>` on a stub row names the family member that moved;
+`instance=i/n` on a full-scope row pins the registered array instance.
+Offsets map to source members offline via DWARF on a `-g` image
+(`llvm-dwarfdump --name=<symbol> board.elf`).
+
+**MISMATCH rows** (the dormant folded protocol — production-unreachable
+while ASAN mode suppresses folds; kept rendered for the day a mode
+variant folds again):
+
+```text
+[EJIT-ASAN] MISMATCH tier=0 gen=3 period=asan_cell fn=ejit_asan_bound_probe
+  object=bound@0x82f50020 offset=0x0 src=bound1 kind=entry
+  expected=0x7 first=0x9 count=12                        <- entry stub
+```
 
 **The monitored roster.** A VERBOSE dump prints every registered
 annotated field — the roster for "which fields are we watching": a
-`kind=drift changes=0` row is stable, `changes>=1` is unstable,
-`kind=folded-covered` is watched by a version's folded check instead
-(the MISMATCH rows carry its evidence), and `samples=0` means the scan
-cursor has not reached the site yet. Stable = in the roster without a
-change row. Never in any row: fields rejected at enumeration
-(compile-time VERBOSE logs only), call-site-only bound_ptr objects
-(stub rows only, for the instrumenting version's lifetime), annotated
-globals in never-compiled modules, and fields the frontend excludes
-(volatile, union, bitfield).
+`kind=drift changes=0` row is stable, `changes>=1` is unstable, and
+`samples=0` means the scan cursor has not reached the site yet. Stable =
+in the roster without a change row. Never in any row: fields rejected
+at enumeration (compile-time VERBOSE logs only), call-site-only
+bound_ptr objects (stub rows only, for the instrumenting version's
+lifetime), annotated globals in never-compiled modules, and fields the
+frontend excludes (volatile, union, bitfield).
 
 Stats line: `versions`, `staged`, `watches=<n>/<cap>` (FULL marker),
 `checked_active`, `checks`, `mismatch_samples`, `rate`, `recorded`,
 `uncovered`, `dropped`, `blocked_root`, `retired`, `entry_checks`
-(rotation volume served by the per-core cells), `entry_folded_sites`,
+(scans served by the per-core cells), `entry_folded_sites`,
 `entry_drift_sites` (sites with a frozen record, by kind),
 `entry_drift_checks` (drift observations), `fullscope_sites=<n>/<cap>`
 (FULL marker), `fullscope_folded`, `fullscope_changed`,
-`fullscope_samples`, `drift_uncovered`, `drift_dropped`.
-`checks=0` is not a pass.
+`fullscope_samples`, `drift_uncovered` (includes the expected
+`fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
+`checks=0` is not a pass — it can also mean the switch is off.
 
-`ejit_asan_rotation_status()`: read-only, any core, any time. The header
-and per-core lines (INFO) answer "whose window is it and which argument
-is next"; the per-slot lines are audit depth and print at VERBOSE only:
+`ejit_asan_rotation_status()`: read-only, any core, any time. The
+header, the per-slot lines, and the per-core lines all print at INFO
+(and are throttled like every other dump loop):
 
 ```text
-[EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=1
-[EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2    <- VERBOSE
-[EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) sub=0 bound=1
-  window=37/128 cycles=12 checks=1543
+[EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5 entry_checks=on
+[EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
+[EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
+  skip=16/16 scans=128/128 sweeps=1 checks=1543
 ```
+
+The header's `entry_checks=` answers "why is nothing scanning" first;
+the per-slot line carries the per-function scan status (the aggregate
+scans every core has served for it); the per-core line carries the
+core's active function, its next argument rank, the skip progress, the
+scan progress toward the handoff budget, completed sweeps, and the
+scans served.
 
 ## Coverage and contract
 
-Folded-check coverage: scalar integer/pointer folds with a registered
-source, constant offsets, one fully enumerable unsigned remainder
-(residues <= 16), pointer roots double-checked, bound exemplars probed
-at their frozen snapshot address; the DESIGNATED function's bound folds
-with a constant offset additionally checked at the entry against the
-current argument (lowest bound argument only, capped at
-`EJIT_ASAN_MAX_ENTRY_FIELDS`).
+**Business immunity (the v4 contract).** An ASAN-mode version never
+bakes an annotation-driven value: the business computation always runs
+on the real, loaded data, so a wrong annotation (or a broken pointer
+family) costs performance, never correctness. The evidence answers
+"which annotations lie": a field with `changes>=1` moved; the observed
+value itself is what the business computed with.
 
-Drift coverage: bound-anchored unfolded annotated loads with a constant
-offset (widths 1/8/16/32/64) are observed by the stub; every annotated
-field of every registered object is sampled by the full-scope scan.
-Not covered: volatile annotated loads; residue-driven unfolded bound
-addresses (v1); annotated fields wider than 64 bits or non-scalar;
-registered objects whose base cannot be resolved at walk time;
-bound-anchored annotated loads owned by a non-entry function (a callee
-formal — no stub observes them and no worker watch exists; they surface
-only as VERBOSE drift lines); and the retired-folded blind spot (a
-full-scope site marked folded stays skipped after its version retires).
-Clang's frontend excludes unions, bitfields and volatile fields from the
-annotation, and nested struct members ARE enumerated (element-relative
-offsets) and resolved (recursive layout descent).
+Entry-stub coverage: every function's OWN bound records — every bound
+argument (rank rotation), every field of the argument, uncapped — with
+a constant offset (`modulus == 1`) and a width the hook can observe
+(1/8/16/32/64). Full-scope coverage: every annotated field of every
+registered object, sampled directly (nothing is folded-covered in ASAN
+mode). Not covered: volatile annotated loads; residue-driven bound
+addresses (`modulus > 1`) — under no-fold these lose their only
+evidence channel (the fold-time residue watch), a known v4 regression
+until residue-enumerated surviving sites exist; annotated fields wider
+than 64 bits or non-scalar; registered objects whose base cannot be
+resolved at walk time; bound-anchored annotated loads owned by a
+non-entry function (a callee formal — no stub observes them and no
+worker watch exists; they surface only as VERBOSE drift lines); the
+sampling blind spots (A→B→A between two observations; the skip cadence
+between scans). Clang's frontend excludes unions, bitfields and
+volatile fields from the annotation, and nested struct members ARE
+enumerated (element-relative offsets) and resolved (recursive layout
+descent).
 
 The product contract for bound pointers is unchanged (heap memory,
 lifetime spanning the version, updates coherent across cores) plus the
-family rule the stub enforces empirically. Report-only means a family
-break is OBSERVED, not corrected — a persistent `kind=entry` row is a
-live wrong-answer bug in the business results until the product
-restores consistency (or recompiles); a `kind=drift` row is the
-annotation-truthfulness signal, and the observed value itself is what
-the business computes with.
+family rule the evidence reports. A family break no longer poisons the
+business result — the calls keep returning the REAL values, and the
+stub's DRIFT row names the member that moved.
 
 ## Board smoke
 
@@ -329,43 +330,44 @@ Link only `ejit_test/ejit_asan_sre_test.c` with normal spec5 build flags
 (board-only demo; not enrolled in `build.sh ALL_TESTS`). The EJIT-ASAN
 runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
 `ejit_init_asan`, `ejit_asan_rotation_status`,
-`ejit_asan_set_entry_checks`, `ejit_asan_watch_function`,
-`__ejit_asan_gate`, `__ejit_asan_mismatch`)
-— verify the trimmed image
-still defines them (`nm -g board.elf | grep ejit_asan`). No new external
-symbols were added by the drift observer.
+`ejit_asan_set_entry_checks`, `__ejit_asan_gate`,
+`__ejit_asan_mismatch`) — verify the trimmed image still defines them
+(`nm -g board.elf | grep ejit_asan`). No new external symbols were added
+by the drift observer.
 
 1. Core 6: `test_ejit_asan_start` — initializes with the entry mode
-   (`ejit_init_asan`; PGO off) and designates the bound probe
-   (`ejit_asan_watch_function`).
+   (`ejit_init_asan`; PGO off) and enables the serving switch (it is
+   OFF by default).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
-   global probe's compile; full coverage of the demo folds).
-3. Core 6: `ejit_asan_dump` — stats line shows full probe coverage, zero
-   recorded rows, `entry_checks=0`, and the full-scope table seeded
-   (`fullscope_sites=30/4096`, `fullscope_folded=15`: the probe's folded
-   watch covers cell 1's 15 annotated field slots; cell 0's 15 are
-   scanned).
+   global probe's compile; the annotated loads survive unfolded, the
+   full-scope table is the coverage).
+3. Core 6: `ejit_asan_dump` — stats line shows `entry_checks=0` (the
+   bound probe has not compiled yet) and the full-scope table seeded
+   (`fullscope_sites=30/4096`, `fullscope_folded=0`: nothing folds, so
+   both cells' 15 slots are scanned directly).
 4. Core 16: `test_ejit_asan_bound_sample` — compiles the bound probe
-   from the family exemplar (FamilyA, scale=7, probeBias=0).
+   from the family exemplar (FamilyA, scale=7, probeBias=0); calls
+   return the real 7·input+1.
 5. Core 16: `test_ejit_asan_bound_inject` — 512 calls with the divergent
-   member FamilyB. Every call returns the BAKED computation (7·input+1),
-   the wrong-answer symptom itself.
+   member FamilyB. Every call returns the REAL computation (9·input+1):
+   the wrong-answer symptom is gone by construction; the stub's scans
+   record the family break as drift evidence instead.
 6. Core 16: `test_ejit_asan_drift_inject` — moves FamilyB's probeBias
-   (read with atomic semantics, never folded) to 3 and calls 512 times:
-   every call now returns the REAL value (7i+1+3).
+   (read with atomic semantics) to 3 and calls 512 times: every call
+   returns the REAL value (9i+1+3).
 7. Core 16: `test_ejit_asan_drift_fullscope_inject` — changes cell 0's
-   `slot5[2].value` (covered by no folded watch) to 23.
-8. Core 6: `ejit_asan_dump` (after ~10 s, two scan slices) — exactly one
-   `kind=entry` row (FamilyB, `expected=0x7 first=0x9`), one stub
-   `kind=drift` row (`object=bound@<FamilyB> offset=0x4 initial=0x0
-   last=0x3 changes=1` — every earlier bound-sample call already counted
-   its samples), one `src=metadata` row
-   (`object=gEJitAsanCells@... offset=0x8 instance=0/2 initial=0x0
-   last=0x17 changes=1` — cell 0 is zero at merge time), and the stats
-   reflecting
-   `entry_drift_sites=1 entry_drift_checks>0 fullscope_changed=1`.
-9. Any core: `ejit_asan_rotation_status` — header with `drift_sites=1`,
-   per-core `sub=/bound=/window=` lines at INFO; per-slot lines at
-   VERBOSE.
+   `slot5[2].value` to 23.
+8. Core 6: `ejit_asan_dump` (after ~10 s, two scan slices) — one stub
+   `kind=drift` row for the bound scale field
+   (`object=bound@<FamilyB> offset=0x0 initial=0x7 last=0x9
+   changes>=1`, its samples growing with every 17th call), one stub
+   `kind=drift` row for probeBias (`offset=0x4 initial=0x0 last=0x3`),
+   one `src=metadata` row (`offset=0x8 instance=0/2 initial=0x0
+   last=0x17`), NO `kind=entry` row (the folded protocol is dormant),
+   and the stats reflecting
+   `entry_drift_sites=2 entry_drift_checks>0 fullscope_changed=1`.
+9. Any core: `ejit_asan_rotation_status` — header with
+   `entry_checks=on drift_sites=2 sweeps>=1`, per-slot lines with
+   `scans=` at INFO, per-core `skip=/scans=/sweeps=/checks=` lines.
 
 Reboot before repeating; the injection commands are diagnostic-only.
