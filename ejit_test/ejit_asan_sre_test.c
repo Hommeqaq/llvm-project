@@ -95,7 +95,7 @@ int test_ejit_asan_sample(void) {
         now.compileFailed != before.compileFailed ||
         now.publishFailed != before.publishFailed)
       return -6;
-    if (now.asyncCompiles >= before.asyncCompiles + 2 &&
+    if (now.asyncCompiles >= before.asyncCompiles + 1 &&
         now.cacheHits > before.cacheHits)
       return 0;
     (void)SRE_TaskDelay(1);

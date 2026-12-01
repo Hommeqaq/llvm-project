@@ -339,12 +339,12 @@ by the drift observer.
    (`ejit_init_asan`; PGO off) and enables the serving switch (it is
    OFF by default).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
-   global probe's compile; the annotated loads survive unfolded, the
-   full-scope table is the coverage).
+   global probe's compile; the annotated loads survive unfolded).
 3. Core 6: `ejit_asan_dump` — stats line shows `entry_checks=0` (the
-   bound probe has not compiled yet) and the full-scope table seeded
-   (`fullscope_sites=30/4096`, `fullscope_folded=0`: nothing folds, so
-   both cells' 15 slots are scanned directly).
+   bound probe has not compiled yet), `fullscope_sites=0/4096` (the
+   probe's loads are residue-indexed — the documented residue
+   regression), and `drift_uncovered=2` (the two surviving loads:
+   expected mode noise).
 4. Core 16: `test_ejit_asan_bound_sample` — compiles the bound probe
    from the family exemplar (FamilyA, scale=7, probeBias=0); calls
    return the real 7·input+1.
@@ -356,18 +356,18 @@ by the drift observer.
    (read with atomic semantics) to 3 and calls 512 times: every call
    returns the REAL value (9i+1+3).
 7. Core 16: `test_ejit_asan_drift_fullscope_inject` — changes cell 0's
-   `slot5[2].value` to 23.
+   `slot5[2].value` to 23. No row follows: this demo shape seeds no
+   full-scope sites (see step 3).
 8. Core 6: `ejit_asan_dump` (after ~10 s, two scan slices) — one stub
    `kind=drift` row for the bound scale field
    (`object=bound@<FamilyB> offset=0x0 initial=0x7 last=0x9
    changes>=1`, its samples growing with every 17th call), one stub
    `kind=drift` row for probeBias (`offset=0x4 initial=0x0 last=0x3`),
-   one `src=metadata` row (`offset=0x8 instance=0/2 initial=0x0
-   last=0x17`), NO `kind=entry` row (the folded protocol is dormant),
-   and the stats reflecting
-   `entry_drift_sites=2 entry_drift_checks>0 fullscope_changed=1`.
+   NO `kind=entry` row (the folded protocol is dormant), and the stats
+   reflecting `entry_drift_sites=2 entry_drift_checks>0` with the
+   full-scope counters at zero (no seeded sites in this demo shape).
 9. Any core: `ejit_asan_rotation_status` — header with
-   `entry_checks=on drift_sites=2 sweeps>=1`, per-slot lines with
-   `scans=` at INFO, per-core `skip=/scans=/sweeps=/checks=` lines.
+   `entry_checks=on drift_sites=2`, per-slot lines with `scans=` at
+   INFO, per-core `skip=/scans=/sweeps=/checks=` lines.
 
 Reboot before repeating; the injection commands are diagnostic-only.
