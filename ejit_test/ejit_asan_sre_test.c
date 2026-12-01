@@ -82,9 +82,6 @@ int test_ejit_asan_sample(void) {
     return -2;
   if (ejit_asan_probe(1, 0, 0) != 16)
     return -3;
-  ejit_status_t publish = ejit_publish_pending_code();
-  if (publish != EJIT_OK && publish != EJIT_ERR_DISABLED)
-    return -4;
   for (uint32_t i = 1; i <= 65536; ++i) {
     if (ejit_asan_probe(1, (uint16_t)i, i) != i + 16)
       return -5;
@@ -126,12 +123,6 @@ int test_ejit_asan_bound_sample(void) {
   if (ejit_taskpool_get_stats(&before) != EJIT_OK)
     return -2;
   (void)ejit_asan_bound_probe(1, &gAsanFamilyA, 3);
-  // Batched-publish builds stage the Baseline compile until an explicit
-  // publication flushes it; without this call the wait below can never see
-  // the compile (see EJIT_SRE_CODE_POOL.md).
-  ejit_status_t publish = ejit_publish_pending_code();
-  if (publish != EJIT_OK && publish != EJIT_ERR_DISABLED)
-    return -6;
   for (uint32_t i = 1; i <= 65536; ++i) {
     if (ejit_asan_bound_probe(1, &gAsanFamilyA, i) != 7u * i + 1u)
       return -3;

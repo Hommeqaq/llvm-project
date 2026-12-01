@@ -3580,7 +3580,15 @@ bool EJitSharedTaskPool::pollOne() {
     EJIT_STAT_INC(state_->counters.compileFailed);
     return true;
   }
+  // ASAN mode runs every compile as a plain Baseline and has no publication
+  // cadence to flush the batch on (PGO flows never hit the staging: their
+  // first compile is Instrumented and immediate). Keep ASAN-mode Baselines
+  // on the immediate path — the unbatched one — giving up the allocation
+  // sorting a diagnostic mode does not need.
   if (codeReadyFn_ && codeBatchFlushFn_ &&
+#ifdef EJIT_ASAN
+      !asanCompileFn_ &&
+#endif
       decodeReqTier(Req.funcIndex) == kEJitTierBaseline) {
     if (pendingBatchCompiles_.size() >= kEJitSharedQueueSlots) {
       dedupClear(Req.funcIndex, Req.generation);
@@ -3601,6 +3609,13 @@ bool EJitSharedTaskPool::pollOne() {
     return true;
   }
   runCompile(Req);
+#ifdef EJIT_ASAN
+  // The immediate ASAN compile parks its result in the batch publication
+  // (freshly linked code stays RW until the flush seals it); flush here so
+  // the version goes live without any business-side publish call.
+  if (asanCompileFn_ && decodeReqTier(Req.funcIndex) == kEJitTierBaseline)
+    (void)flushCodeBatch();
+#endif
   return true;
 }
 
