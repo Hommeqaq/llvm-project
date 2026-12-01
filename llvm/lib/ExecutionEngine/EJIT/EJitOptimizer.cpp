@@ -255,6 +255,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   // live only after the compile, so the next arming on any core serves
   // every bound argument this stub scans.
   ejitAsanSetSlotBound(Slot, RankArgs.size());
+  EJIT_DIAG("entry stub fn=%s slot=%u fields=%llu bound=%llu",
+            Ctx.fnName.c_str(), Slot,
+            static_cast<unsigned long long>(Published.size()),
+            static_cast<unsigned long long>(RankArgs.size()));
 
   LLVMContext &C = M.getContext();
   auto *GateTy =
@@ -329,6 +333,8 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
                              PeriodArrayRegistry &Registry) {
   if (!Ctx.asanCapture)
     return;
+  EJIT_DIAG("drift walk enter fn=%s bound_ptrs=%llu", Ctx.fnName.c_str(),
+            static_cast<unsigned long long>(Ctx.boundPointers.size()));
   // Same construction as the substitution pass: without the root function
   // the bound-argument propagation falls back to unique-binder inference,
   // which is ambiguous in multi-entry modules and loses every bound state.
@@ -340,6 +346,12 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
   Pass.setAsanNoFoldLoads(Ctx.asanMode);
   Pass.initFromModule(M);
   Pass.captureDriftSites(M, *Ctx.asanCapture);
+  EJIT_DIAG("drift walk exit fn=%s folds=%llu annotated=%llu uncovered=%llu",
+            Ctx.fnName.c_str(),
+            static_cast<unsigned long long>(Ctx.asanCapture->entryFolds.size()),
+            static_cast<unsigned long long>(
+                Ctx.asanCapture->annotatedFields.size()),
+            static_cast<unsigned long long>(Ctx.asanCapture->driftUncovered));
 }
 #endif
 
@@ -406,6 +418,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   // Phase 1 - specialize (common to all tiers): turn the period index and
   // every period_const field into a compile-time constant.
   const auto BoundViews = resolveBoundViews(M, ctx);
+  EJIT_DIAG("bound views fn=%s resolved=%llu/%llu", ctx.fnName.c_str(),
+            static_cast<unsigned long long>(BoundViews.size()),
+            static_cast<unsigned long long>(ctx.boundPointers.size()));
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);

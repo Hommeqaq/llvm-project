@@ -2725,8 +2725,8 @@ void EJitStructFieldPass::captureDriftSites(const Module &M,
   const DataLayout &DL = M.getDataLayout();
   auto Uncovered = [&](const char *Reason, const Instruction &I) {
     ++Capture.driftUncovered;
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift uncovered fn=%s reason=%s",
-                      I.getFunction()->getName().str().c_str(), Reason);
+    EJIT_DIAG("[EJIT-ASAN] drift uncovered fn=%s reason=%s",
+              I.getFunction()->getName().str().c_str(), Reason);
   };
 
   // Surviving annotated loads: the ones the fold patterns left in the final
@@ -2822,6 +2822,12 @@ void EJitStructFieldPass::captureDriftSites(const Module &M,
             Uncovered("baseline-undecodable", I);
             continue;
           }
+          EJIT_DIAG("[EJIT-ASAN] drift baseline fn=%s arg=%u offset=%llu "
+                    "width=%u value=0x%llx",
+                    F.getName().str().c_str(),
+                    static_cast<unsigned>(RootArg->getArgNo()),
+                    static_cast<unsigned long long>(*Offset), Width,
+                    static_cast<unsigned long long>(*Bits));
           EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
           EF.function = F.getName().take_front(128).str();
           EF.period =
