@@ -403,6 +403,18 @@ bool EJitCompileDriver::ensureJitEngine() {
   // after registration ran, so the list is the only record of them left.
   for (auto &sym : userSymbols_)
     jitEngine_->addUserSymbol(sym.first, sym.second);
+#ifdef EJIT_ASAN
+  // The entry stub references the two hooks as JIT externals; a bare-metal
+  // symbol provider has no obligation to expose the runtime's own
+  // internals, so the engine carries them itself.
+  if (config_.enableAsan) {
+    jitEngine_->addUserSymbol(
+        "__ejit_asan_gate", reinterpret_cast<void *>(&__ejit_asan_gate));
+    jitEngine_->addUserSymbol(
+        "__ejit_asan_mismatch",
+        reinterpret_cast<void *>(&__ejit_asan_mismatch));
+  }
+#endif
   EJIT_DIAG("OrcJIT engine created successfully");
   return true;
 }

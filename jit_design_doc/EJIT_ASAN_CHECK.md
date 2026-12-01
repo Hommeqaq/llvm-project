@@ -342,7 +342,9 @@ runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
 `ejit_asan_set_entry_checks`, `__ejit_asan_gate`,
 `__ejit_asan_mismatch`) — verify the trimmed image still defines them
 (`nm -g board.elf | grep ejit_asan`). No new external symbols were added
-by the drift observer.
+by the drift observer. The engine also self-registers the two hooks as
+JIT user symbols in ASAN mode, so the bare-metal symbol provider does not
+have to expose them.
 
 1. Core 6: `test_ejit_asan_start` — initializes with the entry mode
    (`ejit_init_asan`; PGO off) and enables the serving switch (it is
