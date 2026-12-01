@@ -82,6 +82,15 @@ evidence counters freeze until the switch flips again — the schedule
 resumes exactly where it stopped. The worker probe and the full-scope
 scan are not affected.
 
+Batched-publish builds (`EJIT_CODE_POOL_BATCHED_PUBLISH`, pinned ON by the
+board preset) stage every Baseline compile until `ejit_publish_pending_code()`
+flushes the batch — a function's first compile never completes without it
+(see EJIT_SRE_CODE_POOL.md). The contract is load-bearing in ASAN mode
+because every compile is plain Baseline (the tier flow is suppressed); PGO
+flows never see it (their first compile is Instrumented, which the pool runs
+immediately). The demo calls the publish right after each function's first
+calls; a product must call it too, at a quiescent point or periodically.
+
 Business code needs no new Clang flag — normal spec5 annotations
 (`ejit_entry`, `ejit_dim`, `ejit_bound_ptr`, `ejit_period_const`) suffice.
 
@@ -346,7 +355,8 @@ by the drift observer.
    regression), and `drift_uncovered=2` (the two surviving loads:
    expected mode noise).
 4. Core 16: `test_ejit_asan_bound_sample` — compiles the bound probe
-   from the family exemplar (FamilyA, scale=7, probeBias=0); calls
+   from the family exemplar (FamilyA, scale=7, probeBias=0; the step's
+   `ejit_publish_pending_code` flushes the staged compile); calls
    return the real 7·input+1.
 5. Core 16: `test_ejit_asan_bound_inject` — 512 calls with the divergent
    member FamilyB. Every call returns the REAL computation (9·input+1):
