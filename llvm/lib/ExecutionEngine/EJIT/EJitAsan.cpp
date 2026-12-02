@@ -17,9 +17,10 @@ using namespace llvm::ejit;
 
 namespace {
 template <typename T> uint64_t readWord(uintptr_t Address, bool LittleEndian) {
-  const T V = __atomic_load_n(reinterpret_cast<const T *>(Address),
-                              __ATOMIC_ACQUIRE);
-  const auto *Bytes = reinterpret_cast<const unsigned char *>(&V);
+  // Byte-wise on purpose: an annotated field may sit at a packed offset, and
+  // an atomic (or any naturally-aligned typed) load traps on the misaligned
+  // address. This is a diagnostic sample, not a synchronization edge.
+  const auto *Bytes = reinterpret_cast<const unsigned char *>(Address);
   uint64_t Bits = 0;
   for (unsigned I = 0; I < sizeof(T); ++I)
     Bits |= uint64_t(Bytes[I]) << (8 * (LittleEndian ? I : sizeof(T) - 1 - I));
