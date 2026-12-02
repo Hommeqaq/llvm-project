@@ -76,10 +76,11 @@ returns `EJIT_ERR_NOT_ACTIVE`. A build without the feature returns
 the serving switch is OFF by default, also after `ejit_init_asan`. The
 switch is one shared flag for every core; settable from any core at any
 time. `ejit_asan_set_entry_checks(0)` stops the serving globally without
-recompiling: the gate serves nothing for every already-compiled stub,
-each instrumented call keeps only the irreducible gate call, and the
-evidence counters freeze until the switch flips again — the schedule
-resumes exactly where it stopped. The worker probe and the full-scope
+recompiling: every already-compiled stub short-circuits on an inline
+load of the shared flag — a disabled switch costs one load and one
+branch per call, no gate call at all — and the evidence counters freeze
+until the switch flips again — the schedule resumes exactly where it
+stopped. The worker probe and the full-scope
 scan are not affected.
 
 Batched-publish builds (`EJIT_CODE_POOL_BATCHED_PUBLISH`, pinned ON by the
@@ -122,7 +123,9 @@ observed as their baseline. At the very END of the optimization pipeline
 emitter splits the function's entry block and emits one merged stub:
 
 ```text
-head:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
+head:   %on = load i32 @__ejit_asan_entry_enabled
+        br %on, %gate, %cont         ; off switch: no gate call at all
+gate:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
         switch %sub, label %cont [ i32 0, label %check0 ]
                                         [ i32 1, label %check1 ] ...
 checkK: the Kth bound argument's records:
@@ -270,15 +273,17 @@ bound_ptr objects (stub rows only, for the instrumenting version's
 lifetime), annotated globals in never-compiled modules, and fields the
 frontend excludes (volatile, union, bitfield).
 
-Stats line: `versions`, `staged`, `watches=<n>/<cap>` (FULL marker),
-`checked_active`, `checks`, `mismatch_samples`, `rate`, `recorded`,
-`uncovered`, `dropped`, `blocked_root`, `retired`, `entry_checks`
-(scans served by the per-core cells), `entry_folded_sites`,
-`entry_drift_sites` (sites with a frozen record, by kind),
-`entry_drift_checks` (drift observations), `fullscope_sites=<n>/<cap>`
-(FULL marker), `fullscope_folded`, `fullscope_changed`,
-`fullscope_samples`, `drift_uncovered` (includes the expected
-`fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
+Stats lines (two). The `probe:` line carries the dormant
+folded-protocol and worker-probe aggregates: `versions`, `staged`,
+`watches=<n>/<cap>` (FULL marker), `checked_active`, `checks`,
+`mismatch_samples`, `rate`, `recorded`, `uncovered`, `dropped`,
+`blocked_root`, `retired`. The `drift:` line carries the live evidence:
+`entry_checks` (scans served by the per-core cells), `entry_folded_sites`,
+`entry_drift_sites` (every published drift site), `entry_drift_changed`
+(sites with a frozen record), `entry_drift_checks` (drift observations),
+`fullscope_sites=<n>/<cap>` (FULL marker), `fullscope_folded`,
+`fullscope_changed`, `fullscope_samples`, `drift_uncovered` (includes the
+expected `fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
 `checks=0` is not a pass — it can also mean the switch is off.
 
 `ejit_asan_rotation_status()`: read-only, any core, any time. The
@@ -352,7 +357,8 @@ them.
    OFF by default).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
    global probe's compile; the annotated loads survive unfolded).
-3. Core 6: `ejit_asan_dump` — stats line shows `entry_checks=0` (the
+3. Core 6: `ejit_asan_dump` — the drift stats line shows
+   `entry_checks=0` (the
    bound probe has not compiled yet), `fullscope_sites=0/4096` (the
    probe's loads are residue-indexed — the documented residue
    regression), and `drift_uncovered=2` (the two surviving loads:
@@ -376,7 +382,8 @@ them.
    changes>=1`, its samples growing with every 17th call), one stub
    `kind=drift` row for probeBias (`offset=0x4 initial=0x0 last=0x3`),
    NO `kind=entry` row (the folded protocol is dormant), and the stats
-   reflecting `entry_drift_sites=2 entry_drift_checks>0` with the
+   reflecting `entry_drift_sites=2 entry_drift_changed=2
+   entry_drift_checks>0` with the
    full-scope counters at zero (no seeded sites in this demo shape).
 9. Any core: `ejit_asan_rotation_status` — header with
    `entry_checks=on drift_sites=2`, per-slot lines with `scans=` at

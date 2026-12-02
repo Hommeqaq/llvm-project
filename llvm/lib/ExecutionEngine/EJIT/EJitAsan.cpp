@@ -58,6 +58,10 @@ EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
 } // namespace ejit
 } // namespace llvm
 
+extern "C" {
+EJIT_SHARED_SECTION EJitAtomicU32 __ejit_asan_entry_enabled;
+}
+
 namespace llvm {
 namespace ejit {
 
@@ -100,7 +104,7 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
 }
 
 void ejitAsanSetEntryChecksEnabled(bool Enabled) {
-  gEJitAsanState.entryChecksEnabled.storeRelaxed(Enabled ? 1u : 0u);
+  __ejit_asan_entry_enabled.storeRelaxed(Enabled ? 1u : 0u);
 }
 
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
@@ -152,7 +156,7 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 /// the rank to scan or -1 when the serving switch is off, this core is
 /// serving another function, or the calling slot is not armable.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
-  if (!gEJitAsanState.entryChecksEnabled.loadRelaxed())
+  if (!__ejit_asan_entry_enabled.loadRelaxed())
     return -1;
   if (Slot >= EJIT_ASAN_MAX_SLOTS)
     return -1; // Stale stub with an out-of-table id: never arm it.
@@ -648,7 +652,7 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   // the shared cells), sites whose sticky record froze (folded mismatches
   // vs drift changes), and the drift observation volume.
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
-           EntryDriftChecks = 0;
+           EntryDriftChanged = 0, EntryDriftChecks = 0;
   for (const auto &Cell : gEJitAsanState.cells)
     EntryChecks += Cell.checks;
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
@@ -658,9 +662,10 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
     const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
     if (gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift) {
       EntryDriftChecks += R.samples.loadRelaxed();
-      EntryDriftSites += R.recorded.loadAcquire() >= 2;
+      ++EntryDriftSites;
+      EntryDriftChanged += R.recorded.loadAcquire() >= 2;
     } else {
-      EntryFoldedSites += R.recorded.loadAcquire() >= 2;
+      ++EntryFoldedSites;
     }
   }
   // Full-scope tier aggregates: boot-lifetime sites, folded ones (skipped
@@ -676,13 +681,10 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   }
   const bool FullSites = fullSites_.size() >= MaxFullSites;
   EJIT_DIAG_RAW(
-      "[EJIT-ASAN] versions=%llu staged=%llu watches=%u/%u%s "
+      "[EJIT-ASAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
       "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
       "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
-      "blocked_root=%llu retired=%llu entry_checks=%llu "
-      "entry_folded_sites=%llu entry_drift_sites=%llu entry_drift_checks=%llu "
-      "fullscope_sites=%llu/%u%s fullscope_folded=%llu fullscope_changed=%llu "
-      "fullscope_samples=%llu drift_uncovered=%llu drift_dropped=%llu",
+      "blocked_root=%llu retired=%llu",
       (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
       retainedWatches_, MaxWatches,
       Full ? " FULL" : "",
@@ -690,9 +692,16 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       (unsigned long long)activeProbes_, (unsigned long long)checks_,
       (unsigned long long)mismatchSamples_, GlobalRate / 10u, GlobalRate % 10u,
       Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
-      (unsigned long long)blockedRoot_, (unsigned long long)retired_,
+      (unsigned long long)blockedRoot_, (unsigned long long)retired_);
+  EJIT_DIAG_RAW(
+      "[EJIT-ASAN] drift: entry_checks=%llu entry_folded_sites=%llu "
+      "entry_drift_sites=%llu entry_drift_changed=%llu "
+      "entry_drift_checks=%llu fullscope_sites=%llu/%u%s "
+      "fullscope_folded=%llu fullscope_changed=%llu "
+      "fullscope_samples=%llu drift_uncovered=%llu drift_dropped=%llu",
       (unsigned long long)EntryChecks, (unsigned long long)EntryFoldedSites,
       (unsigned long long)EntryDriftSites,
+      (unsigned long long)EntryDriftChanged,
       (unsigned long long)EntryDriftChecks,
       (unsigned long long)fullSites_.size(), MaxFullSites,
       FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,

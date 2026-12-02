@@ -279,6 +279,17 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   BasicBlock *Cont = Head->splitBasicBlock(It, "asan.cont");
   Head->getTerminator()->eraseFromParent();
   IRBuilder<> B(Head);
+  // The off-switch short-circuit: one inline load and branch per call, so a
+  // disabled switch never pays the gate call. The gate re-checks the flag,
+  // so a flip between the load and the call stays safe.
+  auto *Flag = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_asan_entry_enabled", Type::getInt32Ty(C)));
+  Value *On = B.CreateICmpNE(
+      B.CreateLoad(Type::getInt32Ty(C), Flag, "asan.enabled"),
+      B.getInt32(0), "asan.on");
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateCondBr(On, GateBB, Cont);
+  B.SetInsertPoint(GateBB);
   CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "asan.sub");
   SwitchInst *Rotate =
       B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));

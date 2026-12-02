@@ -148,11 +148,6 @@ struct EJitAsanState {
   EJitAtomicU32 siteCounter; // Next monotonic site id (single writer).
   EJitAsanSite sites[EJIT_ASAN_MAX_SITES];
   EJitAsanSticky sticky[EJIT_ASAN_MAX_SITES];
-  // Serving switch, shared by every core: 0 = OFF (the loader-zero product
-  // default — the gate returns -1 for every call until
-  // ejit_asan_set_entry_checks(1)), 1 = serving. Settable from any core;
-  // takes effect on every core's next call without recompiling anything.
-  EJitAtomicU32 entryChecksEnabled;
 };
 
 // The blob must be a real implicit-lifetime object: loader-zero-filled, no
@@ -175,6 +170,13 @@ static_assert(sizeof(EJitAsanState) <= 256 * 1024,
 // .bss. Defined in EJitAsan.cpp.
 extern EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
 
+// The serving switch, standalone so the JIT stub can reference it as a
+// plain symbol: shared by every core, loader-zero = OFF (the gate returns
+// -1 for every call until ejit_asan_set_entry_checks(1)), 1 = serving.
+// Settable from any core; takes effect on every core's next call without
+// recompiling anything. Defined in EJitAsan.cpp.
+extern "C" EJIT_SHARED_SECTION EJitAtomicU32 __ejit_asan_entry_enabled;
+
 // Copy a name into a fixed-capacity field, truncating with a terminator.
 inline void ejitAsanCopyName(char *Dst, size_t Cap, StringRef Src) {
   size_t N = Src.size() < Cap - 1 ? Src.size() : Cap - 1;
@@ -192,7 +194,7 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName);
 // snapshots it when arming the slot.
 void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound);
 
-// Flip the serving switch (EJitAsanState::entryChecksEnabled).
+// Flip the serving switch (__ejit_asan_entry_enabled).
 void ejitAsanSetEntryChecksEnabled(bool Enabled);
 
 // Publish one emitted site and return its id. Fields must be fully known;

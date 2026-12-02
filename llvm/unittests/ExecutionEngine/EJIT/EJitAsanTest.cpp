@@ -401,6 +401,7 @@ void resetAsanBlob() {
   // enables them.
   std::memset(static_cast<void *>(&gEJitAsanState), 0,
               sizeof(gEJitAsanState));
+  __ejit_asan_entry_enabled.storeRelaxed(0u);
 }
 
 void enableAsanEntryChecks() {
@@ -563,7 +564,7 @@ TEST(EJitAsan, EntryChecksDefaultOffUntilEnabled) {
   for (unsigned K = 0; K < 3; ++K)
     EXPECT_EQ(__ejit_asan_gate(Slot), -1);
   EXPECT_EQ(gEJitAsanState.cells[0].bound, 0u);
-  EXPECT_EQ(gEJitAsanState.entryChecksEnabled.loadRelaxed(), 0u);
+  EXPECT_EQ(__ejit_asan_entry_enabled.loadRelaxed(), 0u);
   // Enable: the next call arms and scans.
   EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
   EXPECT_EQ(__ejit_asan_gate(Slot), 0);
@@ -861,6 +862,9 @@ TEST(EJitAsan, AsanModeBoundProbeReturnsRealValueAndRecordsDrift) {
   Syms[J->mangleAndIntern("__ejit_asan_mismatch")] =
       orc::ExecutorSymbolDef(orc::ExecutorAddr::fromPtr(&__ejit_asan_mismatch),
                              JITSymbolFlags::Exported);
+  Syms[J->mangleAndIntern("__ejit_asan_entry_enabled")] = orc::ExecutorSymbolDef(
+      orc::ExecutorAddr::fromPtr(&__ejit_asan_entry_enabled),
+      JITSymbolFlags::Exported);
   cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Syms))));
   cantFail(J->addIRModule(
       orc::ThreadSafeModule(std::move(M), std::move(C))));
@@ -1735,6 +1739,9 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   Syms[J->mangleAndIntern("__ejit_asan_mismatch")] =
       orc::ExecutorSymbolDef(orc::ExecutorAddr::fromPtr(&__ejit_asan_mismatch),
                              JITSymbolFlags::Exported);
+  Syms[J->mangleAndIntern("__ejit_asan_entry_enabled")] = orc::ExecutorSymbolDef(
+      orc::ExecutorAddr::fromPtr(&__ejit_asan_entry_enabled),
+      JITSymbolFlags::Exported);
   cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Syms))));
   cantFail(J->addIRModule(
       orc::ThreadSafeModule(std::move(M), std::move(C))));
@@ -1759,6 +1766,10 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   const std::string Pristine = DumpAt(EJIT_LOG_VERBOSE);
   EXPECT_NE(Pristine.find("kind=drift"), std::string::npos);
   EXPECT_NE(Pristine.find("changes=0 samples=0"), std::string::npos);
+  // A never-changed drift site still counts as a site; only the changed
+  // tally stays at zero.
+  EXPECT_NE(Pristine.find("entry_drift_sites=1"), std::string::npos);
+  EXPECT_NE(Pristine.find("entry_drift_changed=0"), std::string::npos);
 
   // Divergent member observed on the first scan (the arming call).
   EXPECT_EQ(Probe(1, Bad), 0x55aa55aa);
@@ -1788,6 +1799,7 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   EXPECT_NE(Out.find("initial=0x11223344 last=0x11223344"), std::string::npos);
   EXPECT_NE(Out.find("changes=2 samples=3"), std::string::npos);
   EXPECT_NE(Out.find("entry_drift_sites=1"), std::string::npos);
+  EXPECT_NE(Out.find("entry_drift_changed=1"), std::string::npos);
   EXPECT_NE(Out.find("entry_drift_checks=3"), std::string::npos);
   EXPECT_NE(Out.find("entry_folded_sites=0"), std::string::npos);
   // The forensic detail line is VERBOSE-only.

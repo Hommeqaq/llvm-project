@@ -1252,7 +1252,7 @@ ejit_status_t ejit_asan_rotation_status(void) {
   EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u drift_sites=%u "
                 "entry_checks=%s",
                 UsedSlots, EJIT_ASAN_MAX_SLOTS, Sites, DriftSites,
-                gEJitAsanState.entryChecksEnabled.loadRelaxed() ? "on"
+                __ejit_asan_entry_enabled.loadRelaxed() ? "on"
                                                                 : "off");
   // One line per function: the per-function scan status.
   for (uint32_t I = 0; I < UsedSlots && I < EJIT_ASAN_MAX_SLOTS; ++I) {
