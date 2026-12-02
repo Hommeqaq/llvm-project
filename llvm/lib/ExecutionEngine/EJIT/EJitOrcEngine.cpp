@@ -1198,15 +1198,18 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   // optimization pipeline after this load-time scan, so none of its
   // references appear as IR declarations here. Freestanding targets have no
   // process-symbol fallback, so the engine carries them itself: the two
-  // hooks, and the shared entry-checks flag the stub's inline off-switch
-  // reads.
+  // hooks, and (freestanding) the per-core scheduling cell the stub reads
+  // with one constant load.
   for (auto [HookName, HookAddr] :
        {std::pair{"__ejit_asan_gate",
                   reinterpret_cast<void *>(&__ejit_asan_gate)},
         std::pair{"__ejit_asan_mismatch",
                   reinterpret_cast<void *>(&__ejit_asan_mismatch)},
-        std::pair{"__ejit_asan_entry_enabled",
-                  reinterpret_cast<void *>(&__ejit_asan_entry_enabled)}})
+#ifdef EJIT_FREESTANDING
+        std::pair{"__ejit_asan_cell",
+                  reinterpret_cast<void *>(&__ejit_asan_cell)}
+#endif
+       })
     globalSymbols[P->J->mangleAndIntern(HookName)] = orc::ExecutorSymbolDef(
         orc::ExecutorAddr::fromPtr(HookAddr), JITSymbolFlags::Exported);
 #endif

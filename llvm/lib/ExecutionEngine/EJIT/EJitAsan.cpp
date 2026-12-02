@@ -58,9 +58,17 @@ EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
 } // namespace ejit
 } // namespace llvm
 
+#ifdef EJIT_FREESTANDING
 extern "C" {
-EJIT_SHARED_SECTION EJitAtomicU32 __ejit_asan_entry_enabled;
+EJitAsanCell __ejit_asan_cell; // Per-core private by the platform.
 }
+#else
+namespace llvm {
+namespace ejit {
+EJitAsanCell gEJitAsanHostCells[EJIT_ASAN_MAX_CORES];
+} // namespace ejit
+} // namespace llvm
+#endif
 
 namespace llvm {
 namespace ejit {
@@ -101,10 +109,6 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
   while (Bound > Cur && !S.boundCount.compareExchange(Cur, Bound))
     if (Cur >= Bound)
       break; // Lost the race to a writer that already raised the maximum.
-}
-
-void ejitAsanSetEntryChecksEnabled(bool Enabled) {
-  __ejit_asan_entry_enabled.storeRelaxed(Enabled ? 1u : 0u);
 }
 
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
@@ -153,30 +157,35 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 /// the core skips EJIT_ASAN_SCAN_INTERVAL calls. A scan checks exactly one
 /// bound argument of the active function (all its published fields), so
 /// the returned rank rotates 0..bound-1 across consecutive scans. Returns
-/// the rank to scan or -1 when the serving switch is off, this core is
-/// serving another function, or the calling slot is not armable.
+/// the rank to scan or -1 when this core is serving another function or
+/// the calling slot is not armable.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
-  if (!__ejit_asan_entry_enabled.loadRelaxed())
-    return -1;
   if (Slot >= EJIT_ASAN_MAX_SLOTS)
     return -1; // Stale stub with an out-of-table id: never arm it.
+#ifdef EJIT_FREESTANDING
+  // The cell is a plain global: this core's private instance, one constant
+  // address, no identity lookup. The core id is only needed for the display
+  // mirror below, at scan frequency.
+  EJitAsanCell &C = __ejit_asan_cell;
+#else
   const uint32_t Core = EJitCoreId::current();
   if (Core >= EJIT_ASAN_MAX_CORES)
     return -1; // Safely degraded: this core never checks.
-  EJitAsanCell &C = gEJitAsanState.cells[Core];
-  if (C.bound == 0) {
+  EJitAsanCell &C = gEJitAsanHostCells[Core];
+#endif
+  if (C.active == 0) {
     // Idle core: arm the CALLING slot, but only when it is live — a dead
     // slot can never complete a scan budget and would wedge this core's
     // schedule forever.
     const uint32_t Bound = gEJitAsanState.slots[Slot].boundCount.loadRelaxed();
     if (Bound == 0)
       return -1;
-    C.slot = Slot;
+    C.active = Slot + 1;
     C.bound = Bound;
     C.scans = 0;
     C.nextRank = 0;
     C.countdown = 0; // The first call after arming scans immediately.
-  } else if (C.slot != Slot) {
+  } else if (C.active != Slot + 1) {
     return -1; // This core is serving another function.
   }
   if (C.countdown != 0) {
@@ -185,12 +194,13 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   }
   // Scan this call: one argument, all its fields.
   C.countdown = EJIT_ASAN_SCAN_INTERVAL;
+  const uint32_t ServedSlot = C.active - 1;
   const int32_t Rank = static_cast<int32_t>(C.nextRank);
   C.nextRank = C.nextRank + 1 >= C.bound ? 0 : C.nextRank + 1;
   ++C.scans;
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
-  gEJitAsanState.slots[C.slot].scans.fetchAddRelaxed(1);
+  gEJitAsanState.slots[ServedSlot].scans.fetchAddRelaxed(1);
   if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION) {
     // Handoff: the next live slot, cyclic; dead slots are skipped for the
     // same liveness reason as the arming above (a v1 deviation by design —
@@ -198,23 +208,37 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
     // scan). With the current slot always live the search always finds
     // one, at worst the same slot re-armed alone.
     uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
-    if (Used <= C.slot)
-      Used = C.slot + 1; // A stale slotsUsed read must not clip the search.
-    uint32_t Next = C.slot;
+    if (Used <= ServedSlot)
+      Used = ServedSlot + 1; // A stale slotsUsed read must not clip the search.
+    uint32_t Next = ServedSlot;
     for (uint32_t Off = 1; Off <= Used; ++Off) {
-      const uint32_t Cand = (C.slot + Off) % Used;
+      const uint32_t Cand = (ServedSlot + Off) % Used;
       if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
         Next = Cand;
         break;
       }
     }
-    if (Next <= C.slot)
+    if (Next <= ServedSlot)
       ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
-    C.slot = Next;
+    C.active = Next + 1;
     C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
     C.scans = 0;
     C.nextRank = 0;
     C.countdown = 0; // The next function's first call scans immediately.
+  }
+#ifdef EJIT_FREESTANDING
+  const uint32_t Core = EJitCoreId::current(); // Display mirror only.
+#endif
+  if (Core < EJIT_ASAN_MAX_CORES) {
+    EJitAsanCellShadow &D = gEJitAsanState.cellShadow[Core];
+    D.core = Core;
+    D.active = C.active;
+    D.bound = C.bound;
+    D.countdown = C.countdown;
+    D.scans = C.scans;
+    D.nextRank = C.nextRank;
+    D.sweeps = C.sweeps;
+    D.checks = C.checks;
   }
   return Rank;
 }
@@ -653,8 +677,8 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   // vs drift changes), and the drift observation volume.
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
            EntryDriftChanged = 0, EntryDriftChecks = 0;
-  for (const auto &Cell : gEJitAsanState.cells)
-    EntryChecks += Cell.checks;
+  for (const auto &D : gEJitAsanState.cellShadow)
+    EntryChecks += D.checks;
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
     if (!gEJitAsanState.sites[Si].published.loadAcquire())

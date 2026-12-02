@@ -47,17 +47,20 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_SCAN_INTERVAL` | 16 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
 | `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
 | `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
-| `EJIT_ASAN_MAX_CORES` | 64 | entry stub: per-core rotation cell capacity (in [1, 256]; cores above it never check) |
+| `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
 | `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
 
 The aarch64_be preset pins all of the above. The build knob compiles the
-feature in; USE is a runtime opt-in in two steps:
+feature in; USE is the mode itself — one step:
 
 ```c
 ejit_init_asan(0);                     // instead of ejit_init: the mode
-ejit_asan_set_entry_checks(1);         // the switch is OFF by default
 ```
+
+The entry scans start as soon as functions compile; there is no serving
+switch (the mode is the opt-in, and the per-call cost is small enough to
+need none).
 
 `ejit_init_asan()` takes the same config as `ejit_init` and forces the
 mode on for the boot. The mode has priority over online-PGO and the
@@ -72,16 +75,17 @@ inert: no probe slices, no scan, no stubs, and `ejit_asan_dump()`
 returns `EJIT_ERR_NOT_ACTIVE`. A build without the feature returns
 `EJIT_ERR_DISABLED` without initializing.
 
-`ejit_asan_set_entry_checks(1)` is required to start the entry scans —
-the serving switch is OFF by default, also after `ejit_init_asan`. The
-switch is one shared flag for every core; settable from any core at any
-time. `ejit_asan_set_entry_checks(0)` stops the serving globally without
-recompiling: every already-compiled stub short-circuits on an inline
-load of the shared flag — a disabled switch costs one load and one
-branch per call, no gate call at all — and the evidence counters freeze
-until the switch flips again — the schedule resumes exactly where it
-stopped. The worker probe and the full-scope
-scan are not affected.
+Per instrumented call, the stub costs:
+
+| caller | cost |
+|---|---|
+| a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch — no call, no write, no shared traffic |
+| the served function, between scans | one more private load and store (the skip countdown) |
+| the served function, on a scan (every 17th call at the default interval) | the gate call plus the field loads and hook calls |
+
+The scheduling cell is per-core private (on the board a plain global gives
+every core its own instance), so the skip-countdown writes never leave the
+core's own cache line.
 
 Batched-publish builds (`EJIT_CODE_POOL_BATCHED_PUBLISH`, pinned ON by the
 board preset) normally stage every Baseline compile until
@@ -123,8 +127,11 @@ observed as their baseline. At the very END of the optimization pipeline
 emitter splits the function's entry block and emits one merged stub:
 
 ```text
-head:   %on = load i32 @__ejit_asan_entry_enabled
-        br %on, %gate, %cont         ; off switch: no gate call at all
+head:   %act = load @__ejit_asan_cell.active   ; private, one constant load
+        %act == 0 or == this stub's slot+1?
+        no  -> cont                            ; a non-served call is done
+served: %cd = load @__ejit_asan_cell.countdown ; private, plain access
+        %cd != 0 -> store (%cd-1) -> cont      ; interval skip, no call
 gate:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
         switch %sub, label %cont [ i32 0, label %check0 ]
                                         [ i32 1, label %check1 ] ...
@@ -133,6 +140,10 @@ checkK: the Kth bound argument's records:
         report the value through the hook, rejoin
 cont:   <original body>
 ```
+
+Hosted builds emit the simpler `gate:` tail directly (the cell lives in an
+indexed array there, so the stub cannot address it with one load; the gate
+keeps the skip logic).
 
 A scan of rank K checks ONE bound argument — ALL of its records — and
 the ranks rotate across consecutive scans. The stub resolves
@@ -152,11 +163,12 @@ slots (claimed but never registered) are never armed and are skipped at
 handoff — a deliberate deviation from v1's "no dead-slot skip": a
 completion-driven handoff that lands on a dead slot would wait forever
 for scans that can never happen. Cores beyond `EJIT_ASAN_MAX_CORES`
-are safely degraded. One wedge remains by design: a core whose armed
-function stops being called never hands off (no timeout; disable
-freezes rather than disarms) — a stuck `rotation core=N` line is a
-scheduling observation, not a gate bug. `ejit_asan_set_entry_checks(0)`
-suspends the serving globally for every already-compiled stub.
+keep scanning without a rotation-status line. One wedge remains by
+design: a core whose armed function stops being called never hands off
+(no timeout) — a stuck `rotation core=N` line is a scheduling
+observation, not a gate bug. The per-core display reads a scan-time
+mirror (the cells themselves are per-core private); a line is current
+as of that core's last scan.
 
 **The drift walk.** At both final-code exits, before stub emission (the
 stub's own observation loads match the metadata-free bound-field
@@ -278,27 +290,26 @@ folded-protocol and worker-probe aggregates: `versions`, `staged`,
 `watches=<n>/<cap>` (FULL marker), `checked_active`, `checks`,
 `mismatch_samples`, `rate`, `recorded`, `uncovered`, `dropped`,
 `blocked_root`, `retired`. The `drift:` line carries the live evidence:
-`entry_checks` (scans served by the per-core cells), `entry_folded_sites`,
+`entry_checks` (scans served, aggregated through the display mirror),
+`entry_folded_sites`,
 `entry_drift_sites` (every published drift site), `entry_drift_changed`
 (sites with a frozen record), `entry_drift_checks` (drift observations),
 `fullscope_sites=<n>/<cap>` (FULL marker), `fullscope_folded`,
 `fullscope_changed`, `fullscope_samples`, `drift_uncovered` (includes the
 expected `fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
-`checks=0` is not a pass — it can also mean the switch is off.
 
 `ejit_asan_rotation_status()`: read-only, any core, any time. The
 header, the per-slot lines, and the per-core lines all print at INFO
 (and are throttled like every other dump loop):
 
 ```text
-[EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5 entry_checks=on
+[EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5
 [EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
 [EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
   skip=16/16 scans=128/128 sweeps=1 checks=1543
 ```
 
-The header's `entry_checks=` answers "why is nothing scanning" first;
-the per-slot line carries the per-function scan status (the aggregate
+The per-slot line carries the per-function scan status (the aggregate
 scans every core has served for it); the per-core line carries the
 core's active function, its next argument rank, the skip progress, the
 scan progress toward the handoff budget, completed sweeps, and the
@@ -344,8 +355,7 @@ Link only `ejit_test/ejit_asan_sre_test.c` with normal spec5 build flags
 (board-only demo; not enrolled in `build.sh ALL_TESTS`). The EJIT-ASAN
 runtime entry symbols are lipo GC roots (`ejit_asan_dump`,
 `ejit_init_asan`, `ejit_asan_rotation_status`,
-`ejit_asan_set_entry_checks`, `__ejit_asan_gate`,
-`__ejit_asan_mismatch`) — verify the trimmed image still defines them
+`__ejit_asan_gate`, `__ejit_asan_mismatch`) — verify the trimmed image still defines them
 (`nm -g board.elf | grep ejit_asan`). No new external symbols were added
 by the drift observer. The engine also defines the two hooks itself when
 loading a specialization (pipeline-emitted references, the same class as
@@ -353,13 +363,12 @@ the libcalls), so the bare-metal symbol provider does not have to expose
 them.
 
 1. Core 6: `test_ejit_asan_start` — initializes with the entry mode
-   (`ejit_init_asan`; PGO off) and enables the serving switch (it is
-   OFF by default).
+   (`ejit_init_asan`; PGO off).
 2. Core 16: `test_ejit_asan_sample` — worker-probe demo (waits for the
    global probe's compile; the annotated loads survive unfolded).
 3. Core 6: `ejit_asan_dump` — the drift stats line shows
-   `entry_checks=0` (the
-   bound probe has not compiled yet), `fullscope_sites=0/4096` (the
+   `entry_checks=0` (the bound probe has not compiled yet),
+   `fullscope_sites=0/4096` (the
    probe's loads are residue-indexed — the documented residue
    regression), and `drift_uncovered=2` (the two surviving loads:
    expected mode noise).
@@ -386,7 +395,7 @@ them.
    entry_drift_checks>0` with the
    full-scope counters at zero (no seeded sites in this demo shape).
 9. Any core: `ejit_asan_rotation_status` — header with
-   `entry_checks=on drift_sites=2`, per-slot lines with `scans=` at
+   `drift_sites=2`, per-slot lines with `scans=` at
    INFO, per-core `skip=/scans=/sweeps=/checks=` lines.
 
 Reboot before repeating; the injection commands are diagnostic-only.

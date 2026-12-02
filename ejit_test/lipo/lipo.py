@@ -387,7 +387,6 @@ def doit_gc_merge(args):
         "ejit_print_period_const_ranking", "ejit_print_mayconst_ranking",
         "ejit_asan_dump",
         "ejit_init_asan", "ejit_asan_rotation_status",
-        "ejit_asan_set_entry_checks",
         # EJIT-ASAN entry-stub hooks: emitted JIT code calls these through
         # absolute symbols (same shape as the inline-cache root above — the
         # caller lives in JIT'd code, not in the runtime, so gc-merge would

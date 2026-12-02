@@ -76,16 +76,19 @@ constexpr uint32_t kEJitAsanNoSlot = 0xFFFFFFFFu;
 constexpr uint8_t kEJitAsanKindFolded = 0;
 constexpr uint8_t kEJitAsanKindDrift = 1;
 
-// One scan-scheduling cell per core. Single writer on the hot path: only the
-// core that owns the cell ever writes it (the gate), so every field is a
-// plain load/store resolving in that core's private L1 — no atomics, no
-// coherence traffic, cache-line padded against false sharing. Other cores
-// read cells only from the read-only rotation-status diagnostic.
+// One scan-scheduling cell per core, stored per-core-private: on the
+// freestanding platform a plain global gives every core its own instance at
+// the same VA (the emitted stub reaches it with one constant load); on host
+// an indexed array models the cores. Single writer on the hot path: only the
+// owning core ever writes it, so every field is a plain load/store — no
+// atomics, no coherence traffic, cache-line padded against false sharing.
 struct alignas(64) EJitAsanCell {
-  uint32_t slot;      // Slot this core is currently scanning.
-  uint32_t bound;     // 0 = idle: arm on the next call from a live slot.
-                      // Else the argument count snapshotted at arming; a
-                      // later registration waits for the next arming.
+  uint32_t active;    // 0 = idle: arm on the next call from a live slot;
+                      // else slot+1 of the slot this core is scanning. The
+                      // stub's single per-call load: a non-served function
+                      // pays it, a compare, and a branch — nothing else.
+  uint32_t bound;     // Argument count snapshotted at arming; a later
+                      // registration waits for the next arming.
   uint32_t countdown; // Calls left to skip before the next scan; 0 = scan
                       // on this gate call.
   uint32_t scans;     // Scans completed for the active function.
@@ -141,8 +144,23 @@ struct EJitAsanSticky {
   EJitAtomicU64 lastSeen;     // Drift baseline, seeded at publish.
 };
 
+// Scan-time display mirror of one core's cell. The cell itself is
+// per-core private, so the gate copies it here on every scan for the
+// rotation-status diagnostic and the dump's entry_checks aggregate — written
+// at scan frequency only, never on the hot path.
+struct EJitAsanCellShadow {
+  uint32_t core;
+  uint32_t active;
+  uint32_t bound;
+  uint32_t countdown;
+  uint32_t scans;
+  uint32_t nextRank;
+  uint32_t sweeps;
+  uint32_t checks;
+};
+
 struct EJitAsanState {
-  EJitAsanCell cells[EJIT_ASAN_MAX_CORES];
+  EJitAsanCellShadow cellShadow[EJIT_ASAN_MAX_CORES];
   EJitAsanSlot slots[EJIT_ASAN_MAX_SLOTS];
   EJitAtomicU32 slotsUsed;   // Monotonic claimed-slot count (single writer).
   EJitAtomicU32 siteCounter; // Next monotonic site id (single writer).
@@ -170,12 +188,16 @@ static_assert(sizeof(EJitAsanState) <= 256 * 1024,
 // .bss. Defined in EJitAsan.cpp.
 extern EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
 
-// The serving switch, standalone so the JIT stub can reference it as a
-// plain symbol: shared by every core, loader-zero = OFF (the gate returns
-// -1 for every call until ejit_asan_set_entry_checks(1)), 1 = serving.
-// Settable from any core; takes effect on every core's next call without
-// recompiling anything. Defined in EJitAsan.cpp.
-extern "C" EJIT_SHARED_SECTION EJitAtomicU32 __ejit_asan_entry_enabled;
+// The scheduling cell. Freestanding: one plain global — the platform gives
+// every core its own private instance at the same VA, and the emitted stub
+// references the symbol directly (the engine defines it at load time, like
+// the hooks). Host: an indexed array, so the simulated multi-core tests keep
+// separate schedules.
+#ifdef EJIT_FREESTANDING
+extern "C" EJitAsanCell __ejit_asan_cell;
+#else
+extern EJitAsanCell gEJitAsanHostCells[EJIT_ASAN_MAX_CORES];
+#endif
 
 // Copy a name into a fixed-capacity field, truncating with a terminator.
 inline void ejitAsanCopyName(char *Dst, size_t Cap, StringRef Src) {
@@ -193,9 +215,6 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName);
 // Monotonic running max of the slot's bound-argument count; a core
 // snapshots it when arming the slot.
 void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound);
-
-// Flip the serving switch (__ejit_asan_entry_enabled).
-void ejitAsanSetEntryChecksEnabled(bool Enabled);
 
 // Publish one emitted site and return its id. Fields must be fully known;
 // the id is what the emitted stub embeds. Kind selects the hook protocol

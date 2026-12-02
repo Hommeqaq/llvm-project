@@ -279,17 +279,45 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   BasicBlock *Cont = Head->splitBasicBlock(It, "asan.cont");
   Head->getTerminator()->eraseFromParent();
   IRBuilder<> B(Head);
-  // The off-switch short-circuit: one inline load and branch per call, so a
-  // disabled switch never pays the gate call. The gate re-checks the flag,
-  // so a flip between the load and the call stays safe.
-  auto *Flag = cast<GlobalVariable>(
-      M.getOrInsertGlobal("__ejit_asan_entry_enabled", Type::getInt32Ty(C)));
-  Value *On = B.CreateICmpNE(
-      B.CreateLoad(Type::getInt32Ty(C), Flag, "asan.enabled"),
-      B.getInt32(0), "asan.on");
+#ifdef EJIT_FREESTANDING
+  // The per-core schedule is one plain global (the platform gives every
+  // core its own instance), so the stub reaches it with one constant load:
+  // a call of a NON-served function costs that load, a compare, and a
+  // branch — no call, no write, no shared traffic. Only the served
+  // function's calls go further: the countdown skip below, then the gate.
+  auto *Cell = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_asan_cell", B.getInt8Ty()));
+  auto *ActAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, active)), "asan.cact");
+  Value *Act =
+      B.CreateAlignedLoad(B.getInt32Ty(), ActAddr, Align(4), "asan.active");
+  Value *Go = B.CreateOr(
+      B.CreateICmpEQ(Act, B.getInt32(0), "asan.idle"),
+      B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "asan.mine"), "asan.go");
+  BasicBlock *Served = BasicBlock::Create(C, "asan.served", F, Cont);
+  B.CreateCondBr(Go, Served, Cont);
+  B.SetInsertPoint(Served);
+  // Interval skip, inline on the private cell: a plain load and store, the
+  // owning core is the only writer.
+  auto *CdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, countdown)), "asan.ccd");
+  Value *Cd =
+      B.CreateAlignedLoad(B.getInt32Ty(), CdAddr, Align(4), "asan.cd");
+  BasicBlock *Dec = BasicBlock::Create(C, "asan.dec", F, Cont);
   BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
-  B.CreateCondBr(On, GateBB, Cont);
+  B.CreateCondBr(B.CreateICmpNE(Cd, B.getInt32(0), "asan.skip"), Dec, GateBB);
+  B.SetInsertPoint(Dec);
+  B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "asan.next"), CdAddr,
+                       Align(4));
+  B.CreateBr(Cont);
   B.SetInsertPoint(GateBB);
+#else
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateBr(GateBB);
+  B.SetInsertPoint(GateBB);
+#endif
   CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "asan.sub");
   SwitchInst *Rotate =
       B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));

@@ -401,12 +401,10 @@ void resetAsanBlob() {
   // enables them.
   std::memset(static_cast<void *>(&gEJitAsanState), 0,
               sizeof(gEJitAsanState));
-  __ejit_asan_entry_enabled.storeRelaxed(0u);
+  std::memset(static_cast<void *>(gEJitAsanHostCells), 0,
+              sizeof(gEJitAsanHostCells));
 }
 
-void enableAsanEntryChecks() {
-  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
-}
 
 // LLJIT (the end-to-end test) needs the native target registered once per
 // process, mirroring EJitVpScalarSpecTest.
@@ -443,7 +441,6 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   ASSERT_EQ(SlotB, 2u);
   ejitAsanSetSlotBound(SlotA, 2);
   ejitAsanSetSlotBound(SlotB, 1);
-  enableAsanEntryChecks();
 
   EJitCoreId::setCurrentForTest(0);
   // A dead slot (claimed, never registered) never arms.
@@ -460,7 +457,7 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
     EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
   EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
   EXPECT_EQ(gEJitAsanState.slots[SlotA].scans.loadRelaxed(), 3u);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 3u);
+  EXPECT_EQ(gEJitAsanHostCells[0].checks, 3u);
 
   // Complete A's budget; the ranks keep alternating on every scan. The
   // dead slot sits between A and B in the table.
@@ -473,10 +470,10 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   // dormant and B's first call scans immediately.
   EXPECT_EQ(__ejit_asan_gate(SlotA), -1);
   EXPECT_EQ(__ejit_asan_gate(SlotB), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].slot, SlotB);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks,
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotB + 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].checks,
             EJIT_ASAN_SCANS_PER_FUNCTION + 1u);
-  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 0u);
+  EXPECT_EQ(gEJitAsanHostCells[0].sweeps, 0u);
 
   // B's budget: single-argument ranks stay 0; its handoff wraps the table
   // (no later live slot) and re-arms A — one sweep completed.
@@ -487,13 +484,13 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   }
   EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
   EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].sweeps, 1u);
 
   // The schedule is per core: core 1 is independent — its first call arms
   // its own caller's slot with a fresh skip countdown.
   EJitCoreId::setCurrentForTest(1);
   EXPECT_EQ(__ejit_asan_gate(SlotB), 0);
-  EXPECT_EQ(gEJitAsanState.cells[1].scans, 1u);
+  EXPECT_EQ(gEJitAsanHostCells[1].scans, 1u);
   // The per-slot aggregate counts every core's scans of the function:
   // A served its full budget plus the re-arming scan, B the same plus core
   // 1's scan.
@@ -516,7 +513,6 @@ TEST(EJitAsan, GateBoundsRankRotationByArmedSnapshot) {
   resetAsanBlob();
   const uint32_t Slot = ejitAsanClaimSlot("fn");
   ejitAsanSetSlotBound(Slot, 1);
-  enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   const unsigned I = EJIT_ASAN_SCAN_INTERVAL;
   // The arming snapshots the argument count: with one registered argument
@@ -531,61 +527,23 @@ TEST(EJitAsan, GateBoundsRankRotationByArmedSnapshot) {
       EXPECT_EQ(__ejit_asan_gate(Slot), -1);
     EXPECT_EQ(__ejit_asan_gate(Slot), 0);
   }
-  EXPECT_EQ(gEJitAsanState.cells[0].bound, 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].bound, 1u);
   // The budget's LAST scan still serves the snapshot's rank 0 and hands the
   // slot over: the only live slot re-arms itself with the raised count —
   // one sweep — and the ranks now alternate.
   for (unsigned K = 0; K < I; ++K)
     EXPECT_EQ(__ejit_asan_gate(Slot), -1);
   EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
+  EXPECT_EQ(gEJitAsanHostCells[0].bound, 2u);
   EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
-  EXPECT_EQ(gEJitAsanState.cells[0].sweeps, 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].bound, 2u);
+  EXPECT_EQ(gEJitAsanHostCells[0].sweeps, 1u);
   for (unsigned K = 0; K < I; ++K)
     EXPECT_EQ(__ejit_asan_gate(Slot), -1);
   EXPECT_EQ(__ejit_asan_gate(Slot), 1);
   // Monotonic maximum: a smaller count never shrinks the snapshot.
   ejitAsanSetSlotBound(Slot, 1);
-  EXPECT_EQ(gEJitAsanState.cells[0].bound, 2u);
-  EJitCoreId::resetForTest();
-}
-
-TEST(EJitAsan, EntryChecksDefaultOffUntilEnabled) {
-  // The frozen-skip-countdown subject exists only with a nonzero interval.
-  if (EJIT_ASAN_SCAN_INTERVAL == 0)
-    GTEST_SKIP() << "test assumes EJIT_ASAN_SCAN_INTERVAL >= 1";
-  resetAsanBlob();
-  const uint32_t Slot = ejitAsanClaimSlot("probe");
-  ejitAsanSetSlotBound(Slot, 1);
-  EJitCoreId::setCurrentForTest(0);
-  // The loader-zero default is OFF: a live slot serves nothing and the
-  // core never arms.
-  for (unsigned K = 0; K < 3; ++K)
-    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
-  EXPECT_EQ(gEJitAsanState.cells[0].bound, 0u);
-  EXPECT_EQ(__ejit_asan_entry_enabled.loadRelaxed(), 0u);
-  // Enable: the next call arms and scans.
-  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
-  EXPECT_EQ(gEJitAsanState.slots[Slot].scans.loadRelaxed(), 1u);
-  // Disable: every gate serves nothing and all counters freeze — the skip
-  // countdown included.
-  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
-  const uint32_t Countdown = gEJitAsanState.cells[0].countdown;
-  EXPECT_NE(Countdown, 0u);
-  for (unsigned K = 0; K < 3; ++K)
-    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
-  EXPECT_EQ(gEJitAsanState.cells[0].countdown, Countdown);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 1u);
-  EXPECT_EQ(gEJitAsanState.slots[Slot].scans.loadRelaxed(), 1u);
-  // Re-enable: the skip cadence resumes exactly where it froze.
-  EXPECT_EQ(ejit_asan_set_entry_checks(1), EJIT_OK);
-  for (unsigned K = 0; K < Countdown; ++K)
-    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
-  EXPECT_EQ(__ejit_asan_gate(Slot), 0);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
+  EXPECT_EQ(gEJitAsanHostCells[0].bound, 2u);
   EJitCoreId::resetForTest();
 }
 
@@ -825,7 +783,6 @@ TEST(EJitAsan, AsanModeBoundProbeReturnsRealValueAndRecordsDrift) {
   // value (never a baked constant), and the stub's scan records the
   // annotation-breaking transfer as drift evidence.
   resetAsanBlob();
-  enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   auto C = std::make_unique<LLVMContext>();
   auto M = makeBoundFoldModule(*C);
@@ -862,9 +819,6 @@ TEST(EJitAsan, AsanModeBoundProbeReturnsRealValueAndRecordsDrift) {
   Syms[J->mangleAndIntern("__ejit_asan_mismatch")] =
       orc::ExecutorSymbolDef(orc::ExecutorAddr::fromPtr(&__ejit_asan_mismatch),
                              JITSymbolFlags::Exported);
-  Syms[J->mangleAndIntern("__ejit_asan_entry_enabled")] = orc::ExecutorSymbolDef(
-      orc::ExecutorAddr::fromPtr(&__ejit_asan_entry_enabled),
-      JITSymbolFlags::Exported);
   cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Syms))));
   cantFail(J->addIRModule(
       orc::ThreadSafeModule(std::move(M), std::move(C))));
@@ -894,7 +848,7 @@ TEST(EJitAsan, AsanModeBoundProbeReturnsRealValueAndRecordsDrift) {
   EXPECT_EQ(R.samples.loadRelaxed(), 2u);
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 2u);
   EXPECT_EQ(R.lastSeen.loadRelaxed(), kBoundExpected);
-  EXPECT_EQ(gEJitAsanState.cells[0].checks, 2u);
+  EXPECT_EQ(gEJitAsanHostCells[0].checks, 2u);
   EJitCoreId::resetForTest();
 }
 
@@ -1019,7 +973,6 @@ TEST(EJitAsan, DumpReportsEntryRowsAndStats) {
   ASSERT_NE(Site, kEJitAsanNoSite);
   ejitAsanSetSlotBound(Slot, 1);
   EJitCoreId::setCurrentForTest(0);
-  enableAsanEntryChecks();
   EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Serve one check on this core.
   EJitCoreId::resetForTest();
   uint32_t Buffer = 0xdeadbeefu;
@@ -1692,7 +1645,6 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   // call returns the REAL value — unlike a folded mismatch, nothing is
   // masked.
   resetAsanBlob();
-  enableAsanEntryChecks();
   EJitCoreId::setCurrentForTest(0);
   auto C = std::make_unique<LLVMContext>();
   SMDiagnostic Err;
@@ -1739,9 +1691,6 @@ TEST(EJitAsan, DriftStubEndToEndRecordsDivergentBuffer) {
   Syms[J->mangleAndIntern("__ejit_asan_mismatch")] =
       orc::ExecutorSymbolDef(orc::ExecutorAddr::fromPtr(&__ejit_asan_mismatch),
                              JITSymbolFlags::Exported);
-  Syms[J->mangleAndIntern("__ejit_asan_entry_enabled")] = orc::ExecutorSymbolDef(
-      orc::ExecutorAddr::fromPtr(&__ejit_asan_entry_enabled),
-      JITSymbolFlags::Exported);
   cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Syms))));
   cantFail(J->addIRModule(
       orc::ThreadSafeModule(std::move(M), std::move(C))));
@@ -1941,12 +1890,11 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
   const uint32_t Slot = ejitAsanClaimSlot("probe");
   ejitAsanSetSlotBound(Slot, 2);
   EJitCoreId::setCurrentForTest(0);
-  enableAsanEntryChecks();
   EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Arm + first scan: rank 0.
   // Walk one call short of the next scan: the skip countdown is visible.
   for (unsigned K = 0; K + 1 < EJIT_ASAN_SCAN_INTERVAL; ++K)
     EXPECT_EQ(__ejit_asan_gate(Slot), -1);
-  const EJitAsanCell &C0 = gEJitAsanState.cells[0];
+  const EJitAsanCell &C0 = gEJitAsanHostCells[0];
   EJitCoreId::resetForTest();
 
   auto Level = ejit_get_log_level();
@@ -1958,7 +1906,6 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
 
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slots=1/"), std::string::npos);
   EXPECT_NE(Out.find("drift_sites=0"), std::string::npos);
-  EXPECT_NE(Out.find("entry_checks=on"), std::string::npos);
   // The per-function scan status prints at INFO: one line per claimed
   // function with its aggregate scan count.
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slot=0(probe) bound=2 sites=0 "
@@ -1968,7 +1915,9 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
   EXPECT_NE(Out.find("rotation core=0"), std::string::npos);
   EXPECT_NE(Out.find("slot=0(probe)"), std::string::npos);
   EXPECT_NE(Out.find("rank_next=1"), std::string::npos);
-  EXPECT_NE(Out.find("skip=" + std::to_string(C0.countdown) + "/" +
+  // The mirror updates at scan frequency, so the printed skip progress is
+  // the at-scan interval head, not the live countdown.
+  EXPECT_NE(Out.find("skip=" + std::to_string(EJIT_ASAN_SCAN_INTERVAL) + "/" +
                      std::to_string(EJIT_ASAN_SCAN_INTERVAL)),
             std::string::npos);
   EXPECT_NE(Out.find("scans=" + std::to_string(C0.scans) + "/" +
@@ -1976,19 +1925,6 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
             std::string::npos);
   EXPECT_NE(Out.find("sweeps=0"), std::string::npos);
   EXPECT_NE(Out.find("checks=1"), std::string::npos);
-
-  // The serving switch is shared state: disabled, the header flips while
-  // the frozen schedule stays visible.
-  EXPECT_EQ(ejit_asan_set_entry_checks(0), EJIT_OK);
-  ejit_set_log_level(EJIT_LOG_INFO);
-  testing::internal::CaptureStdout();
-  EXPECT_EQ(ejit_asan_rotation_status(), EJIT_OK);
-  const std::string Off = testing::internal::GetCapturedStdout();
-  ejit_set_log_level(Level);
-  EXPECT_NE(Off.find("entry_checks=off"), std::string::npos);
-  EXPECT_NE(Off.find("scans=" + std::to_string(C0.scans) + "/" +
-                     std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION)),
-            std::string::npos);
 }
 
 TEST(EJitAsan, InitAsanForcesEntryMode) {

@@ -59,12 +59,9 @@ int test_ejit_asan_start(void) {
   if (ejit_sre_current_core_id() != 6)
     return -1;
   ejit_set_log_level(EJIT_LOG_INFO);
-  // ASAN test mode: the plain pipeline (PGO off). The entry-check serving
-  // is OFF by default, so the demo enables it here (see EJIT_ASAN_CHECK.md).
-  ejit_status_t st = ejit_init_asan(0);
-  if (st != EJIT_OK)
-    return st;
-  return ejit_asan_set_entry_checks(1);
+  // ASAN test mode: the plain pipeline (PGO off). The mode itself is the
+  // opt-in; the entry scans start as soon as functions compile.
+  return ejit_init_asan(0);
 }
 
 int test_ejit_asan_sample(void) {

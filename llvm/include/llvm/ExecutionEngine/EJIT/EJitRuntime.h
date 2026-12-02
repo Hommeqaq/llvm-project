@@ -444,15 +444,6 @@ ejit_status_t ejit_asan_dump(void);
 /// EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_rotation_status(void);
 
-/// Enable or disable the entry-check serving without recompiling. The
-/// switch is OFF by default (also after ejit_init_asan): 1 starts the
-/// scans, 0 makes the gate serve nothing for every already-compiled stub
-/// (each instrumented call keeps only the irreducible gate call; evidence
-/// counters freeze), and serving resumes where it stopped. One shared
-/// switch for every core, settable from any core at any time. Returns
-/// EJIT_ERR_DISABLED in builds without the feature.
-ejit_status_t ejit_asan_set_entry_checks(uint8_t enable);
-
 /// Print the currently-active time-window instances through the platform log:
 /// for each registered period, every active (period, cell) is listed. Works
 /// across builds (queries the same isActive() path the JIT gate uses: the
