@@ -17,9 +17,10 @@ using namespace llvm::ejit;
 
 namespace {
 template <typename T> uint64_t readWord(uintptr_t Address, bool LittleEndian) {
-  const T V = __atomic_load_n(reinterpret_cast<const T *>(Address),
-                              __ATOMIC_ACQUIRE);
-  const auto *Bytes = reinterpret_cast<const unsigned char *>(&V);
+  // Byte-wise on purpose: an annotated field may sit at a packed offset, and
+  // an atomic (or any naturally-aligned typed) load traps on the misaligned
+  // address. This is a diagnostic sample, not a synchronization edge.
+  const auto *Bytes = reinterpret_cast<const unsigned char *>(Address);
   uint64_t Bits = 0;
   for (unsigned I = 0; I < sizeof(T); ++I)
     Bits |= uint64_t(Bytes[I]) << (8 * (LittleEndian ? I : sizeof(T) - 1 - I));
@@ -325,6 +326,8 @@ void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
               "(cap=%u dropped=%u)",
               MaxFullSites, Dropped);
   }
+  EJIT_DIAG("[EJIT-ASAN] fullscope merged total=%llu",
+            static_cast<unsigned long long>(fullSites_.size()));
 }
 
 void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
@@ -385,6 +388,12 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
     if (!sameRequest(I->request, Req))
       continue;
     if (Published) {
+      EJIT_DIAG("[EJIT-ASAN] capture published func=%u folds=%llu live=%llu "
+                "full=%llu",
+                Req.funcIndex,
+                static_cast<unsigned long long>(I->capture.entryFolds.size()),
+                static_cast<unsigned long long>(live_.size()),
+                static_cast<unsigned long long>(fullSites_.size()));
       uncovered_ += I->capture.uncovered;
       dropped_ += I->capture.dropped;
       if (!I->capture.watches.empty()) {
@@ -395,6 +404,9 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
         return;
       }
     }
+    if (!Published)
+      EJIT_DIAG("[EJIT-ASAN] capture discarded func=%u (publish failed)",
+                Req.funcIndex);
     retainedWatches_ -= I->capture.watches.size();
     pending_.erase(I);
     return;
