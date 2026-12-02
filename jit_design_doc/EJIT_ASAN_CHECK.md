@@ -285,11 +285,7 @@ bound_ptr objects (stub rows only, for the instrumenting version's
 lifetime), annotated globals in never-compiled modules, and fields the
 frontend excludes (volatile, union, bitfield).
 
-Stats lines (two). The `probe:` line carries the dormant
-folded-protocol and worker-probe aggregates: `versions`, `staged`,
-`watches=<n>/<cap>` (FULL marker), `checked_active`, `checks`,
-`mismatch_samples`, `rate`, `recorded`, `uncovered`, `dropped`,
-`blocked_root`, `retired`. The `drift:` line carries the live evidence:
+Stats lines: the `drift:` line carries the live evidence:
 `entry_checks` (scans served, aggregated through the display mirror),
 `entry_folded_sites`,
 `entry_drift_sites` (every published drift site), `entry_drift_changed`
@@ -297,6 +293,11 @@ folded-protocol and worker-probe aggregates: `versions`, `staged`,
 `fullscope_sites=<n>/<cap>` (FULL marker), `fullscope_folded`,
 `fullscope_changed`, `fullscope_samples`, `drift_uncovered` (includes the
 expected `fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
+A `probe:` line with the dormant folded tier's aggregates (`versions`,
+`staged`, `watches`, `checked_active`, `checks`, `mismatch_samples`,
+`rate`, `recorded`, `uncovered`, `dropped`, `blocked_root`, `retired`)
+appears only when that tier has something to report — never in no-fold
+ASAN mode.
 
 `ejit_asan_rotation_status()`: read-only, any core, any time. The
 header, the per-slot lines, and the per-core lines all print at INFO

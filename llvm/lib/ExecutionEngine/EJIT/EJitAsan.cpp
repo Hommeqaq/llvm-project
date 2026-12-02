@@ -704,19 +704,25 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
     FullscopeChanged += FS.changes != 0;
   }
   const bool FullSites = fullSites_.size() >= MaxFullSites;
-  EJIT_DIAG_RAW(
-      "[EJIT-ASAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
-      "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
-      "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
-      "blocked_root=%llu retired=%llu",
-      (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
-      retainedWatches_, MaxWatches,
-      Full ? " FULL" : "",
-      (unsigned long long)checkedActiveProbes_,
-      (unsigned long long)activeProbes_, (unsigned long long)checks_,
-      (unsigned long long)mismatchSamples_, GlobalRate / 10u, GlobalRate % 10u,
-      Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
-      (unsigned long long)blockedRoot_, (unsigned long long)retired_);
+  // The dormant folded tier prints only when it has something to report —
+  // in no-fold ASAN mode that is never, and an all-zero line is noise.
+  if (live_.size() || pending_.size() || retainedWatches_ || checks_ ||
+      mismatchSamples_ || Recorded || uncovered_ || dropped_ ||
+      blockedRoot_ || retired_)
+    EJIT_DIAG_RAW(
+        "[EJIT-ASAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
+        "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
+        "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
+        "blocked_root=%llu retired=%llu",
+        (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
+        retainedWatches_, MaxWatches,
+        Full ? " FULL" : "",
+        (unsigned long long)checkedActiveProbes_,
+        (unsigned long long)activeProbes_, (unsigned long long)checks_,
+        (unsigned long long)mismatchSamples_, GlobalRate / 10u,
+        GlobalRate % 10u,
+        Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
+        (unsigned long long)blockedRoot_, (unsigned long long)retired_);
   EJIT_DIAG_RAW(
       "[EJIT-ASAN] drift: entry_checks=%llu entry_folded_sites=%llu "
       "entry_drift_sites=%llu entry_drift_changed=%llu "
