@@ -143,13 +143,14 @@ int test_ejit_asan_bound_sample(void) {
 // so every call returns the REAL computation (FamilyB's scale=9): the
 // wrong-answer symptom is gone by construction, and the entry stub's scans
 // record the family break as drift evidence instead. The bound probe is
-// the demo's only function with a bound_ptr argument; its scans fire on
-// the skip-16-scan-1 cadence.
+// the demo's only function with a bound_ptr argument; one scan fires per
+// skip interval (6400 calls apart at the pinned knob).
 int test_ejit_asan_bound_inject(void) {
   if (ejit_sre_current_core_id() != 16 ||
       !ejit_is_active("asan_cell", 1))
     return -1;
-  for (uint32_t i = 1; i <= 512; ++i)
+  // One full skip interval plus margin, so a scan lands inside the loop.
+  for (uint32_t i = 1; i <= 6600; ++i)
     if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 9u * i + 1u)
       return -2;
   return 0;
@@ -165,7 +166,7 @@ int test_ejit_asan_drift_inject(void) {
       !ejit_is_active("asan_cell", 1))
     return -1;
   __atomic_store_n(&gAsanFamilyB.probeBias, 3u, __ATOMIC_RELEASE);
-  for (uint32_t i = 1; i <= 512; ++i)
+  for (uint32_t i = 1; i <= 6600; ++i)
     if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 9u * i + 1u + 3u)
       return -2;
   return 0;

@@ -30,10 +30,10 @@
 // Entry-scan pacing, target-scoped definitions from the EJIT_ASAN_* CMake
 // cache variables; the #ifndef defaults keep standalone consumers (host
 // unit tests) independent of the board config.
-// Calls one core skips between two scans of the active function: at 16,
-// one scan fires on every 17th call; at 0, every call scans.
+// Calls one core skips between two scans of the active function: at 6400,
+// one scan fires on every 6401st call; at 0, every call scans.
 #ifndef EJIT_ASAN_SCAN_INTERVAL
-#define EJIT_ASAN_SCAN_INTERVAL 16
+#define EJIT_ASAN_SCAN_INTERVAL 6400
 #endif
 // Scans a core must complete for the active function before the gate hands
 // the core to the next live function slot.

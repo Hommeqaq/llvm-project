@@ -975,7 +975,7 @@ set(EJIT_ASAN_MAX_VERSIONS "1024" CACHE STRING
 # hands the slot over after EJIT_ASAN_SCANS_PER_FUNCTION scans. Sites are
 # monotonic in v1 (retirement does not reclaim them); a full budget drops the
 # newest capture with a discoverable log.
-set(EJIT_ASAN_SCAN_INTERVAL "16" CACHE STRING
+set(EJIT_ASAN_SCAN_INTERVAL "6400" CACHE STRING
   "ASAN entry scan: calls a core skips between two scans (>= 0, <= 65535; 0 = scan every call)")
 set(EJIT_ASAN_SCANS_PER_FUNCTION "128" CACHE STRING
   "ASAN entry scan: scans a core serves a function before moving to the next (>= 1, <= 65535)")

@@ -354,8 +354,6 @@ void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
               "(cap=%u dropped=%u)",
               MaxFullSites, Dropped);
   }
-  EJIT_DIAG("[EJIT-ASAN] fullscope merged total=%llu",
-            static_cast<unsigned long long>(fullSites_.size()));
 }
 
 void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
@@ -416,12 +414,6 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
     if (!sameRequest(I->request, Req))
       continue;
     if (Published) {
-      EJIT_DIAG("[EJIT-ASAN] capture published func=%u folds=%llu live=%llu "
-                "full=%llu",
-                Req.funcIndex,
-                static_cast<unsigned long long>(I->capture.entryFolds.size()),
-                static_cast<unsigned long long>(live_.size()),
-                static_cast<unsigned long long>(fullSites_.size()));
       uncovered_ += I->capture.uncovered;
       dropped_ += I->capture.dropped;
       if (!I->capture.watches.empty()) {
@@ -432,9 +424,6 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
         return;
       }
     }
-    if (!Published)
-      EJIT_DIAG("[EJIT-ASAN] capture discarded func=%u (publish failed)",
-                Req.funcIndex);
     retainedWatches_ -= I->capture.watches.size();
     pending_.erase(I);
     return;

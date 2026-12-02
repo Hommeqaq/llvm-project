@@ -44,7 +44,7 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_YIELD_EVERY` | 8 | worker-probe: in-slice yield cadence |
 | `EJIT_ASAN_MAX_WATCHES` | 81920 | worker-probe: global watch budget; overrun trims the NEWEST capture |
 | `EJIT_ASAN_MAX_VERSIONS` | 1024 | worker-probe: simultaneous tracked-version budget |
-| `EJIT_ASAN_SCAN_INTERVAL` | 16 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
+| `EJIT_ASAN_SCAN_INTERVAL` | 6400 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
 | `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
 | `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
@@ -81,7 +81,7 @@ Per instrumented call, the stub costs:
 |---|---|
 | a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch — no call, no write, no shared traffic |
 | the served function, between scans | one more private load and store (the skip countdown) |
-| the served function, on a scan (every 17th call at the default interval) | the gate call plus the field loads and hook calls |
+| the served function, on a scan (every 6401st call at the default interval) | the gate call plus the field loads and hook calls |
 
 The scheduling cell is per-core private (on the board a plain global gives
 every core its own instance), so the skip-countdown writes never leave the
@@ -307,7 +307,7 @@ header, the per-slot lines, and the per-core lines all print at INFO
 [EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5
 [EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
 [EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
-  skip=16/16 scans=128/128 sweeps=1 checks=1543
+  skip=6400/6400 scans=128/128 sweeps=1 checks=1543
 ```
 
 The per-slot line carries the per-function scan status (the aggregate
@@ -376,12 +376,13 @@ them.
 4. Core 16: `test_ejit_asan_bound_sample` — compiles the bound probe
    from the family exemplar (FamilyA, scale=7, probeBias=0); calls
    return the real 7·input+1.
-5. Core 16: `test_ejit_asan_bound_inject` — 512 calls with the divergent
+5. Core 16: `test_ejit_asan_bound_inject` — 6600 calls (one interval plus
+   margin) with the divergent
    member FamilyB. Every call returns the REAL computation (9·input+1):
    the wrong-answer symptom is gone by construction; the stub's scans
    record the family break as drift evidence instead.
 6. Core 16: `test_ejit_asan_drift_inject` — moves FamilyB's probeBias
-   (read with atomic semantics) to 3 and calls 512 times: every call
+   (read with atomic semantics) to 3 and calls 6600 times: every call
    returns the REAL value (9i+1+3).
 7. Core 16: `test_ejit_asan_drift_fullscope_inject` — changes cell 0's
    `slot5[2].value` to 23. No row follows: this demo shape seeds no
@@ -389,7 +390,7 @@ them.
 8. Core 6: `ejit_asan_dump` (after ~10 s, two scan slices) — one stub
    `kind=drift` row for the bound scale field
    (`object=bound@<FamilyB> offset=0x0 initial=0x7 last=0x9
-   changes>=1`, its samples growing with every 17th call), one stub
+   changes>=1`, its samples growing one per skip interval), one stub
    `kind=drift` row for probeBias (`offset=0x4 initial=0x0 last=0x3`),
    NO `kind=entry` row (the folded protocol is dormant), and the stats
    reflecting `entry_drift_sites=2 entry_drift_changed=2
