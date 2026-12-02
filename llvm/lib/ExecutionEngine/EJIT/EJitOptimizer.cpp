@@ -334,10 +334,6 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   // live only after the compile, so the next arming on any core serves
   // every bound argument this stub scans.
   ejitAsanSetSlotBound(Slot, RankArgs.size());
-  EJIT_DIAG("entry stub fn=%s slot=%u fields=%llu bound=%llu",
-            Ctx.fnName.c_str(), Slot,
-            static_cast<unsigned long long>(Published.size()),
-            static_cast<unsigned long long>(RankArgs.size()));
 
   LLVMContext &C = M.getContext();
   auto *GateTy =
@@ -358,6 +354,45 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   BasicBlock *Cont = Head->splitBasicBlock(It, "asan.cont");
   Head->getTerminator()->eraseFromParent();
   IRBuilder<> B(Head);
+#ifdef EJIT_FREESTANDING
+  // The per-core schedule is one plain global (the platform gives every
+  // core its own instance), so the stub reaches it with one constant load:
+  // a call of a NON-served function costs that load, a compare, and a
+  // branch — no call, no write, no shared traffic. Only the served
+  // function's calls go further: the countdown skip below, then the gate.
+  auto *Cell = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_asan_cell", B.getInt8Ty()));
+  auto *ActAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, active)), "asan.cact");
+  Value *Act =
+      B.CreateAlignedLoad(B.getInt32Ty(), ActAddr, Align(4), "asan.active");
+  Value *Go = B.CreateOr(
+      B.CreateICmpEQ(Act, B.getInt32(0), "asan.idle"),
+      B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "asan.mine"), "asan.go");
+  BasicBlock *Served = BasicBlock::Create(C, "asan.served", F, Cont);
+  B.CreateCondBr(Go, Served, Cont);
+  B.SetInsertPoint(Served);
+  // Interval skip, inline on the private cell: a plain load and store, the
+  // owning core is the only writer.
+  auto *CdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, countdown)), "asan.ccd");
+  Value *Cd =
+      B.CreateAlignedLoad(B.getInt32Ty(), CdAddr, Align(4), "asan.cd");
+  BasicBlock *Dec = BasicBlock::Create(C, "asan.dec", F, Cont);
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateCondBr(B.CreateICmpNE(Cd, B.getInt32(0), "asan.skip"), Dec, GateBB);
+  B.SetInsertPoint(Dec);
+  B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "asan.next"), CdAddr,
+                       Align(4));
+  B.CreateBr(Cont);
+  B.SetInsertPoint(GateBB);
+#else
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateBr(GateBB);
+  B.SetInsertPoint(GateBB);
+#endif
   CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "asan.sub");
   SwitchInst *Rotate =
       B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));
@@ -412,8 +447,6 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
                              PeriodArrayRegistry &Registry) {
   if (!Ctx.asanCapture)
     return;
-  EJIT_DIAG("drift walk enter fn=%s bound_ptrs=%llu", Ctx.fnName.c_str(),
-            static_cast<unsigned long long>(Ctx.boundPointers.size()));
   // Same construction as the substitution pass: without the root function
   // the bound-argument propagation falls back to unique-binder inference,
   // which is ambiguous in multi-entry modules and loses every bound state.
@@ -425,12 +458,6 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
   Pass.setAsanNoFoldLoads(Ctx.asanMode);
   Pass.initFromModule(M);
   Pass.captureDriftSites(M, *Ctx.asanCapture);
-  EJIT_DIAG("drift walk exit fn=%s folds=%llu annotated=%llu uncovered=%llu",
-            Ctx.fnName.c_str(),
-            static_cast<unsigned long long>(Ctx.asanCapture->entryFolds.size()),
-            static_cast<unsigned long long>(
-                Ctx.asanCapture->annotatedFields.size()),
-            static_cast<unsigned long long>(Ctx.asanCapture->driftUncovered));
 }
 #endif
 

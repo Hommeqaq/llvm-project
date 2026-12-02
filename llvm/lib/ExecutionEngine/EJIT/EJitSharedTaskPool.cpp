@@ -6577,14 +6577,6 @@ EJitWorkerStep EJitSharedTaskPool::workerPollOnce() {
   }
 }
 
-// Worker-loop liveness probe (extern "C" so a shell can reach the symbols by
-// name). gEJitWorkerLoopLogEvery sets the print cadence in rounds (0 = off);
-// gEJitWorkerLoopCount is the readable round total. A climbing count with
-// last=idle and pending>0 means the loop is alive but never pops; a frozen
-// count means the task is stuck inside one step or dead.
-extern "C" uint32_t gEJitWorkerLoopLogEvery = 10000;
-extern "C" uint64_t gEJitWorkerLoopCount = 0;
-
 void EJitSharedTaskPool::runWorkerLoop() {
   EJIT_DIAG_VERBOSE("shared worker loop enter");
   // Loop until a terminal state. The worker is a PRODUCTION-lifetime task: it
@@ -6597,23 +6589,6 @@ void EJitSharedTaskPool::runWorkerLoop() {
   // (pollOne returns before we idle).
   for (;;) {
     EJitWorkerStep s = workerPollOnce();
-    ++gEJitWorkerLoopCount;
-    if (gEJitWorkerLoopLogEvery != 0 &&
-        gEJitWorkerLoopCount % gEJitWorkerLoopLogEvery == 0) {
-      const char *Step = s == EJitWorkerStep::Idle         ? "idle"
-                         : s == EJitWorkerStep::Consumed   ? "consumed"
-                         : s == EJitWorkerStep::WaitForReady ? "wait-ready"
-                                                             : "exit";
-      EJIT_DIAG("worker loop rounds=%llu last=%s pending=%u compiles=%llu "
-                "state=%u",
-                static_cast<unsigned long long>(gEJitWorkerLoopCount), Step,
-                pendingCount(),
-                state_
-                    ? static_cast<unsigned long long>(
-                          state_->counters.asyncCompiles.loadRelaxed())
-                    : 0ULL,
-                sharedInitState());
-    }
     if (s == EJitWorkerStep::Exit)
       break;
     if (s == EJitWorkerStep::WaitForReady || s == EJitWorkerStep::Idle) {

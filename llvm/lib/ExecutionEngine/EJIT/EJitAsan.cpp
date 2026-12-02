@@ -58,6 +58,18 @@ EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
 } // namespace ejit
 } // namespace llvm
 
+#ifdef EJIT_FREESTANDING
+extern "C" {
+EJitAsanCell __ejit_asan_cell; // Per-core private by the platform.
+}
+#else
+namespace llvm {
+namespace ejit {
+EJitAsanCell gEJitAsanHostCells[EJIT_ASAN_MAX_CORES];
+} // namespace ejit
+} // namespace llvm
+#endif
+
 namespace llvm {
 namespace ejit {
 
@@ -97,10 +109,6 @@ void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
   while (Bound > Cur && !S.boundCount.compareExchange(Cur, Bound))
     if (Cur >= Bound)
       break; // Lost the race to a writer that already raised the maximum.
-}
-
-void ejitAsanSetEntryChecksEnabled(bool Enabled) {
-  gEJitAsanState.entryChecksEnabled.storeRelaxed(Enabled ? 1u : 0u);
 }
 
 uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
@@ -149,30 +157,35 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 /// the core skips EJIT_ASAN_SCAN_INTERVAL calls. A scan checks exactly one
 /// bound argument of the active function (all its published fields), so
 /// the returned rank rotates 0..bound-1 across consecutive scans. Returns
-/// the rank to scan or -1 when the serving switch is off, this core is
-/// serving another function, or the calling slot is not armable.
+/// the rank to scan or -1 when this core is serving another function or
+/// the calling slot is not armable.
 extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
-  if (!gEJitAsanState.entryChecksEnabled.loadRelaxed())
-    return -1;
   if (Slot >= EJIT_ASAN_MAX_SLOTS)
     return -1; // Stale stub with an out-of-table id: never arm it.
+#ifdef EJIT_FREESTANDING
+  // The cell is a plain global: this core's private instance, one constant
+  // address, no identity lookup. The core id is only needed for the display
+  // mirror below, at scan frequency.
+  EJitAsanCell &C = __ejit_asan_cell;
+#else
   const uint32_t Core = EJitCoreId::current();
   if (Core >= EJIT_ASAN_MAX_CORES)
     return -1; // Safely degraded: this core never checks.
-  EJitAsanCell &C = gEJitAsanState.cells[Core];
-  if (C.bound == 0) {
+  EJitAsanCell &C = gEJitAsanHostCells[Core];
+#endif
+  if (C.active == 0) {
     // Idle core: arm the CALLING slot, but only when it is live — a dead
     // slot can never complete a scan budget and would wedge this core's
     // schedule forever.
     const uint32_t Bound = gEJitAsanState.slots[Slot].boundCount.loadRelaxed();
     if (Bound == 0)
       return -1;
-    C.slot = Slot;
+    C.active = Slot + 1;
     C.bound = Bound;
     C.scans = 0;
     C.nextRank = 0;
     C.countdown = 0; // The first call after arming scans immediately.
-  } else if (C.slot != Slot) {
+  } else if (C.active != Slot + 1) {
     return -1; // This core is serving another function.
   }
   if (C.countdown != 0) {
@@ -181,12 +194,13 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   }
   // Scan this call: one argument, all its fields.
   C.countdown = EJIT_ASAN_SCAN_INTERVAL;
+  const uint32_t ServedSlot = C.active - 1;
   const int32_t Rank = static_cast<int32_t>(C.nextRank);
   C.nextRank = C.nextRank + 1 >= C.bound ? 0 : C.nextRank + 1;
   ++C.scans;
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
-  gEJitAsanState.slots[C.slot].scans.fetchAddRelaxed(1);
+  gEJitAsanState.slots[ServedSlot].scans.fetchAddRelaxed(1);
   if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION) {
     // Handoff: the next live slot, cyclic; dead slots are skipped for the
     // same liveness reason as the arming above (a v1 deviation by design —
@@ -194,23 +208,37 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
     // scan). With the current slot always live the search always finds
     // one, at worst the same slot re-armed alone.
     uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
-    if (Used <= C.slot)
-      Used = C.slot + 1; // A stale slotsUsed read must not clip the search.
-    uint32_t Next = C.slot;
+    if (Used <= ServedSlot)
+      Used = ServedSlot + 1; // A stale slotsUsed read must not clip the search.
+    uint32_t Next = ServedSlot;
     for (uint32_t Off = 1; Off <= Used; ++Off) {
-      const uint32_t Cand = (C.slot + Off) % Used;
+      const uint32_t Cand = (ServedSlot + Off) % Used;
       if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
         Next = Cand;
         break;
       }
     }
-    if (Next <= C.slot)
+    if (Next <= ServedSlot)
       ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
-    C.slot = Next;
+    C.active = Next + 1;
     C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
     C.scans = 0;
     C.nextRank = 0;
     C.countdown = 0; // The next function's first call scans immediately.
+  }
+#ifdef EJIT_FREESTANDING
+  const uint32_t Core = EJitCoreId::current(); // Display mirror only.
+#endif
+  if (Core < EJIT_ASAN_MAX_CORES) {
+    EJitAsanCellShadow &D = gEJitAsanState.cellShadow[Core];
+    D.core = Core;
+    D.active = C.active;
+    D.bound = C.bound;
+    D.countdown = C.countdown;
+    D.scans = C.scans;
+    D.nextRank = C.nextRank;
+    D.sweeps = C.sweeps;
+    D.checks = C.checks;
   }
   return Rank;
 }
@@ -326,8 +354,6 @@ void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
               "(cap=%u dropped=%u)",
               MaxFullSites, Dropped);
   }
-  EJIT_DIAG("[EJIT-ASAN] fullscope merged total=%llu",
-            static_cast<unsigned long long>(fullSites_.size()));
 }
 
 void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
@@ -388,12 +414,6 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
     if (!sameRequest(I->request, Req))
       continue;
     if (Published) {
-      EJIT_DIAG("[EJIT-ASAN] capture published func=%u folds=%llu live=%llu "
-                "full=%llu",
-                Req.funcIndex,
-                static_cast<unsigned long long>(I->capture.entryFolds.size()),
-                static_cast<unsigned long long>(live_.size()),
-                static_cast<unsigned long long>(fullSites_.size()));
       uncovered_ += I->capture.uncovered;
       dropped_ += I->capture.dropped;
       if (!I->capture.watches.empty()) {
@@ -404,9 +424,6 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
         return;
       }
     }
-    if (!Published)
-      EJIT_DIAG("[EJIT-ASAN] capture discarded func=%u (publish failed)",
-                Req.funcIndex);
     retainedWatches_ -= I->capture.watches.size();
     pending_.erase(I);
     return;
@@ -648,9 +665,9 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   // the shared cells), sites whose sticky record froze (folded mismatches
   // vs drift changes), and the drift observation volume.
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
-           EntryDriftChecks = 0;
-  for (const auto &Cell : gEJitAsanState.cells)
-    EntryChecks += Cell.checks;
+           EntryDriftChanged = 0, EntryDriftChecks = 0;
+  for (const auto &D : gEJitAsanState.cellShadow)
+    EntryChecks += D.checks;
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
     if (!gEJitAsanState.sites[Si].published.loadAcquire())
@@ -658,9 +675,10 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
     const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
     if (gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift) {
       EntryDriftChecks += R.samples.loadRelaxed();
-      EntryDriftSites += R.recorded.loadAcquire() >= 2;
+      ++EntryDriftSites;
+      EntryDriftChanged += R.recorded.loadAcquire() >= 2;
     } else {
-      EntryFoldedSites += R.recorded.loadAcquire() >= 2;
+      ++EntryFoldedSites;
     }
   }
   // Full-scope tier aggregates: boot-lifetime sites, folded ones (skipped
@@ -675,24 +693,34 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
     FullscopeChanged += FS.changes != 0;
   }
   const bool FullSites = fullSites_.size() >= MaxFullSites;
+  // The dormant folded tier prints only when it has something to report —
+  // in no-fold ASAN mode that is never, and an all-zero line is noise.
+  if (live_.size() || pending_.size() || retainedWatches_ || checks_ ||
+      mismatchSamples_ || Recorded || uncovered_ || dropped_ ||
+      blockedRoot_ || retired_)
+    EJIT_DIAG_RAW(
+        "[EJIT-ASAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
+        "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
+        "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
+        "blocked_root=%llu retired=%llu",
+        (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
+        retainedWatches_, MaxWatches,
+        Full ? " FULL" : "",
+        (unsigned long long)checkedActiveProbes_,
+        (unsigned long long)activeProbes_, (unsigned long long)checks_,
+        (unsigned long long)mismatchSamples_, GlobalRate / 10u,
+        GlobalRate % 10u,
+        Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
+        (unsigned long long)blockedRoot_, (unsigned long long)retired_);
   EJIT_DIAG_RAW(
-      "[EJIT-ASAN] versions=%llu staged=%llu watches=%u/%u%s "
-      "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
-      "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
-      "blocked_root=%llu retired=%llu entry_checks=%llu "
-      "entry_folded_sites=%llu entry_drift_sites=%llu entry_drift_checks=%llu "
-      "fullscope_sites=%llu/%u%s fullscope_folded=%llu fullscope_changed=%llu "
+      "[EJIT-ASAN] drift: entry_checks=%llu entry_folded_sites=%llu "
+      "entry_drift_sites=%llu entry_drift_changed=%llu "
+      "entry_drift_checks=%llu fullscope_sites=%llu/%u%s "
+      "fullscope_folded=%llu fullscope_changed=%llu "
       "fullscope_samples=%llu drift_uncovered=%llu drift_dropped=%llu",
-      (unsigned long long)live_.size(), (unsigned long long)pending_.size(),
-      retainedWatches_, MaxWatches,
-      Full ? " FULL" : "",
-      (unsigned long long)checkedActiveProbes_,
-      (unsigned long long)activeProbes_, (unsigned long long)checks_,
-      (unsigned long long)mismatchSamples_, GlobalRate / 10u, GlobalRate % 10u,
-      Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
-      (unsigned long long)blockedRoot_, (unsigned long long)retired_,
       (unsigned long long)EntryChecks, (unsigned long long)EntryFoldedSites,
       (unsigned long long)EntryDriftSites,
+      (unsigned long long)EntryDriftChanged,
       (unsigned long long)EntryDriftChecks,
       (unsigned long long)fullSites_.size(), MaxFullSites,
       FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,
