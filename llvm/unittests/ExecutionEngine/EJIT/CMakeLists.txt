@@ -304,17 +304,29 @@ set(LLVM_LINK_COMPONENTS
   Analysis
   AsmPrinter
   AsmParser
+  BitReader
+  BitWriter
   CodeGen
   Core
   ExecutionEngine
   Instrumentation
+  # The EJIT sources compiled directly into this target reference the same
+  # pass/pipeline APIs as the EJITTests objects; a shared-library link needs
+  # every directly referenced DSO named explicitly.
+  InstCombine
+  ipo
   JITLink
   OrcJIT
   OrcShared
   Passes
   ProfileData
+  ScalarOpts
   Support
   TargetParser
+  TransformUtils
+  Vectorize
+  native
+  nativecodegen
   )
 add_llvm_unittest(EJITRepresentativeRuntimeTests
   EJitRepresentativeRuntimeTest.cpp
@@ -341,6 +353,8 @@ add_llvm_unittest(EJITRepresentativeRuntimeTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitSrePlatform.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitSreTask_host.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitDiag.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitLinkDiagPlugin.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitLinkOptimizationPlugin.cpp
 

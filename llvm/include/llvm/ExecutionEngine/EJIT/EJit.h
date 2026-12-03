@@ -68,6 +68,7 @@ public:
   bool usesRepresentativeSharing() const {
     return config_.enableRepresentativeSharing;
   }
+  bool usesVersionHashes() const { return config_.enableVersionHashes; }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 

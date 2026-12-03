@@ -178,7 +178,12 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
     cfg.enableRepresentativeSharing = true;
   }
   cfg.preserveDimensions = preserveDimensions || forceRepresentative;
-  cfg.enableVersionHashes = preserveDimensions;
+  // Representative mode preserves dimensions too, and the preserved mode's
+  // baked values are only observable through the version-hash records; leave
+  // the pairing to the init path instead of the worker's manual
+  // ejit_version_hash_enable(1). First use allocates the 16384-row arena
+  // (~12 MB); ejit_version_hash_enable(0) still suppresses recording.
+  cfg.enableVersionHashes = cfg.preserveDimensions;
 
   gEJIT = new (std::nothrow) EJit(cfg);
   if (!gEJIT) {
@@ -1381,6 +1386,12 @@ ejit_status_t ejit_representative_test_timeout(uint64_t ticks, uint32_t maxReele
 
 void *ejit_representative_test_pool(void) {
   return gEJIT ? gEJIT->sharedTaskPool() : nullptr;
+}
+
+int ejit_test_version_hash_pairing(void) {
+  if (!gEJIT)
+    return -1;
+  return gEJIT->usesVersionHashes() ? 1 : 0;
 }
 
 ejit_status_t ejit_representative_copy_group_profile(uint32_t groupIndex,

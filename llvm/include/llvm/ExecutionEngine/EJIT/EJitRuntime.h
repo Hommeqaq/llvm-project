@@ -405,6 +405,8 @@ ejit_status_t ejit_representative_borrow_status(const ejit_borrow_fence_t *scope
 #ifdef EJIT_SRE_TASKPOOL_TESTING
 ejit_status_t ejit_representative_copy_profile(void *buffer, size_t capacity,
                                                size_t *size);
+/// -1 when not initialized, 0/1 for the live runtime's version-hash pairing.
+int ejit_test_version_hash_pairing(void);
 ejit_status_t ejit_representative_get_group_stats(uint32_t groupIndex,
                                                   ejit_representative_stats_t *out);
 void *ejit_representative_test_pool(void);

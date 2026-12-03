@@ -3721,4 +3721,37 @@ TEST(EJitCrossCoreRuntime,
   }
 }
 
+TEST_F(EJitRepresentativeRuntimeTest, InitPairsPreservedDimsWithVersionHashes) {
+  // Runs last: the init/shutdown churn below must not disturb the staged
+  // registration state the earlier tests in this file share.
+  ejit_shutdown();
+  configureVersionHashes(false);
+  resetVersionHashes();
+  // Representative mode forces dimension preservation, and the preserved
+  // mode's baked values are observable only through the version-hash
+  // records: the init path arms them instead of relying on the worker's
+  // manual ejit_version_hash_enable(1). Arming is lazy (first engine
+  // creation), so the pairing is asserted on the live configuration.
+  ejit_config_t Off{};
+  Off.compileMode = EJIT_COMPILE_OFF;
+  Off.optLevel = EJIT_OPT_L2;
+  EXPECT_EQ(ejit_init_pgo_preserved(&Off), EJIT_OK);
+  EXPECT_EQ(ejit_test_version_hash_pairing(), 1);
+  // The suppression valve only stops recording; the pairing survives it.
+  EXPECT_EQ(ejit_version_hash_enable(0), 0);
+  EXPECT_EQ(ejit_test_version_hash_pairing(), 1);
+  ejit_shutdown();
+  EXPECT_EQ(ejit_test_version_hash_pairing(), -1);
+
+  ejit_config_t Async{};
+  Async.compileMode = EJIT_COMPILE_ASYNC;
+  EXPECT_EQ(ejit_init_representative(&Async), EJIT_OK);
+  EXPECT_EQ(ejit_test_version_hash_pairing(), 1);
+  ejit_shutdown();
+
+  EXPECT_EQ(ejit_init_pgo(&Off), EJIT_OK);
+  EXPECT_EQ(ejit_test_version_hash_pairing(), 0);
+  ejit_shutdown();
+}
+
 } // namespace
