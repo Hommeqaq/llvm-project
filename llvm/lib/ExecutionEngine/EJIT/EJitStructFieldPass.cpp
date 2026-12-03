@@ -1479,7 +1479,7 @@ static bool hasAbsoluteAddressContract(const Function &F,
     return false;
   // The built-in static period has no dimension argument; all other periods
   // need the consuming entry's matching period identity and argument.
-  return PeriodName == "static" ||
+  return PeriodName == kEJitStaticPeriod ||
          getMatchingBoundEntryDimensionArg(F, PeriodName).has_value();
 }
 
@@ -1882,9 +1882,16 @@ static const uint8_t *findPeriodAbsoluteAddress(
         auto Instance = llvm::find_if(Witness->instances, [&](const auto &I) {
           return I.first == Info.periodName;
         });
-        if (!Layout || Instance == Witness->instances.end() || !PointeeBase ||
-            Target < PointeeBase ||
-            (Target - PointeeBase) / Layout->Stride != Instance->second) {
+        // Built-in static period: no tracked dimension selects an element,
+        // so the single registered object sits at element 0. Any other
+        // period missing from the witness stays untracked.
+        uint64_t ExpectedElement = 0;
+        const bool Tracked = Instance != Witness->instances.end();
+        if (Tracked)
+          ExpectedElement = Instance->second;
+        if (!Layout || !PointeeBase || Target < PointeeBase ||
+            (!Tracked && Info.periodName != kEJitStaticPeriod) ||
+            (Target - PointeeBase) / Layout->Stride != ExpectedElement) {
           EJIT_DIAG_VERBOSE("preserved-dim pointer load kept: "
                             "untracked-element-or-layout gv=%s",
                             GV->getName().str().c_str());
@@ -2791,9 +2798,18 @@ EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
   GVPeriodMap Eligible;
   for (const auto &[GV, Info] : gvPeriodMap_) {
     if (!GV->getValueType()->isPointerTy() || GV->getAddressSpace() != 0 ||
-        GV->getValueType()->getPointerAddressSpace() != 0 ||
-        !preservedInstance(Info.periodName) ||
-        !hasAbsoluteAddressContract(*Root, Info.periodName))
+        GV->getValueType()->getPointerAddressSpace() != 0)
+      continue;
+    std::optional<uint8_t> Instance = preservedInstance(Info.periodName);
+    if (!Instance) {
+      // Built-in static period: the registration pins the pointee and the
+      // element-0 contract below selects the single object. A real period
+      // the request does not track stays ineligible.
+      if (Info.periodName != kEJitStaticPeriod)
+        continue;
+      Instance = uint8_t(0);
+    }
+    if (!hasAbsoluteAddressContract(*Root, Info.periodName))
       continue;
     unsigned Tags = 0;
     bool ValidShape = true;
@@ -2820,7 +2836,7 @@ EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
       if (!Registered || Registered->periodName != Info.periodName ||
           Registered->arraySize != Info.arraySize)
         continue;
-    } else if (*preservedInstance(Info.periodName) != 0 ||
+    } else if (*Instance != 0 ||
                !registry_.getStaticVarAddr(GV->getName().str())) {
       continue;
     }

@@ -31,7 +31,7 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 namespace {
-enum class RootKind { Array, Pointer, Absolute, Bound };
+enum class RootKind { Array, Pointer, StaticPointer, Absolute, Bound };
 
 struct Probe {
   unsigned Slots;
@@ -65,21 +65,23 @@ struct Probe {
          "  %cell64 = zext i8 %cell to i64\n";
     S << "  %phase = urem i16 %slot"
       << ", " << Slots << "\n  %s64 = zext i16 %phase to i64\n";
-    if (Root == RootKind::Pointer)
+    if (Root == RootKind::Pointer || Root == RootKind::StaticPointer)
       S << "  %root = load ptr, ptr @cfg\n";
     S << "  %p = getelementptr inbounds ";
     if (Root == RootKind::Array)
       S << "[6 x %Row], ptr @cfg, i64 0, i64 %cell64, i32 0, i64 %s64";
     else {
       S << "%Row, ptr ";
-      if (Root == RootKind::Pointer)
+      if (Root == RootKind::Pointer || Root == RootKind::StaticPointer)
         S << "%root";
       else if (Root == RootKind::Bound)
         S << "%object";
       else
         S << "inttoptr (i64 " << reinterpret_cast<uintptr_t>(Data.data())
           << " to ptr)";
-      S << ", i64 " << (Root == RootKind::Bound ? "0" : "%cell64")
+      S << ", i64 "
+        << (Root == RootKind::Bound || Root == RootKind::StaticPointer ? "0"
+                                                                        : "%cell64")
         << ", i32 0, i64 %s64";
     }
     S << "\n  %v = load i32, ptr %p, align 4";
@@ -94,7 +96,8 @@ struct Probe {
       else
         S << ", !8";
     }
-    S << "}\n!1 = !{!\"ejit_group_indexed\", !\"cell\", i32 "
+    S << "}\n!1 = !{!\"ejit_group_indexed\", !\""
+      << (Root == RootKind::StaticPointer ? "static" : "cell") << "\", i32 "
       << (Root == RootKind::Array ? 6 : 0)
       << "}\n"
          "!3 = !{!4, !5, !6";
@@ -132,7 +135,8 @@ struct Probe {
     }
     PeriodArrayRegistry R;
     if (Root != RootKind::Bound) {
-      R.registerArray("cell", "cfg",
+      R.registerArray(Root == RootKind::StaticPointer ? "static" : "cell",
+                      "cfg",
                       Root == RootKind::Array ? static_cast<void *>(Data.data())
                                               : static_cast<void *>(&Pointer),
                       Root == RootKind::Array ? 6 : 0);
@@ -160,7 +164,10 @@ struct Probe {
         ++Returns;
         if (const auto *Value = dyn_cast<ConstantInt>(Ret->getReturnValue())) {
           ++ConstantReturns;
-          EXPECT_EQ(Value->getZExtValue(), 7 + Cell);
+          // A static-period root is dimension-independent: the folded value
+          // is element 0's, not the tracked cell's.
+          EXPECT_EQ(Value->getZExtValue(),
+                    Root == RootKind::StaticPointer ? 7u : 7u + Cell);
         }
       }
       if (const auto *Call = dyn_cast<CallBase>(&I))
@@ -181,8 +188,9 @@ struct Probe {
 } // namespace
 
 TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
-  for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Absolute,
-                        RootKind::Bound})
+  for (RootKind Root :
+       {RootKind::Array, RootKind::Pointer, RootKind::StaticPointer,
+        RootKind::Absolute, RootKind::Bound})
     for (bool Bounds : {false, true}) {
       if (Bounds && (Root == RootKind::Array || Root == RootKind::Bound))
         continue;
@@ -195,7 +203,8 @@ TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
               for (auto Level :
                    {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3}) {
                 // A host pointer slot is not a target-endian pointer slot.
-                if (BE && Root == RootKind::Pointer)
+                if (BE &&
+                    (Root == RootKind::Pointer || Root == RootKind::StaticPointer))
                   continue;
                 Probe P(Slots, Root, Bounds, BE);
                 SCOPED_TRACE(P.ir());
@@ -203,6 +212,58 @@ TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
                 EXPECT_TRUE(P.run(true, Cell, Tier, Level));
               }
     }
+}
+
+TEST(EJitPreservedPointer, StaticPointerRootBoundariesStayRejected) {
+  auto AdjustCase = [](unsigned Case) {
+    return [Case](Module &M, PeriodArrayRegistry &R,
+                  SpecializationContext &Spec) {
+      (void)R;
+      (void)Spec;
+      Function *F = M.getFunction("probe");
+      GlobalVariable *GV = M.getGlobalVariable("cfg");
+      MDNode *MD = GV->getMetadata(MD_EJIT_METADATA);
+      if (Case == 0) {
+        // Drop the layout node: the field-width authorization is missing.
+        GV->setMetadata(MD_EJIT_METADATA,
+                        MDNode::get(M.getContext(), {MD->getOperand(0).get()}));
+      } else if (Case == 1) {
+        // Select element 1 of the single static object: aliasing.
+        for (Instruction &I : instructions(F))
+          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+            GEP->setOperand(
+                1, ConstantInt::get(Type::getInt64Ty(M.getContext()), 1));
+            break;
+          }
+      } else {
+        // Rewrite the group node: an untracked real period (Case == 2) or a
+        // declared array size that disagrees with the registration.
+        MDNode *Group = cast<MDNode>(MD->getOperand(0).get());
+        MDString *Period =
+            Case == 2
+                ? MDString::get(M.getContext(), "other")
+                : cast<MDString>(Group->getOperand(1).get());
+        Metadata *Size =
+            Case == 2
+                ? Group->getOperand(2).get()
+                : ConstantAsMetadata::get(
+                      ConstantInt::get(Type::getInt32Ty(M.getContext()), 4));
+        GV->setMetadata(MD_EJIT_METADATA,
+                        MDNode::get(M.getContext(),
+                                    {MDNode::get(M.getContext(),
+                                                 {Group->getOperand(0).get(),
+                                                  Period, Size}),
+                                     MD->getOperand(1).get()}));
+      }
+    };
+  };
+  for (unsigned Case = 0; Case != 4; ++Case) {
+    Probe P(5, RootKind::StaticPointer, false, false);
+    SCOPED_TRACE(Case);
+    SCOPED_TRACE(P.ir());
+    EXPECT_FALSE(P.run(true, 1, CompileTier::Baseline,
+                       ejit::OptimizationLevel::L2, AdjustCase(Case)));
+  }
 }
 
 TEST(EJitPreservedPointer, UnmarkedLoadsRemainLive) {
