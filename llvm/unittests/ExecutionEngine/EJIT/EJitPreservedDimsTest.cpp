@@ -21,9 +21,11 @@
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
 #include "gtest/gtest.h"
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace llvm;
@@ -100,15 +102,31 @@ static unsigned loads(const Function &F) {
 }
 
 static void replace(Module &M, PeriodArrayRegistry &R,
-                    const SpecializationContext &C) {
+                    const SpecializationContext &C,
+                    std::vector<std::pair<const char *, unsigned>> *Rejects =
+                        nullptr,
+                    const char **InitReject = nullptr) {
   EJitStructFieldPass P(R, C.boundPointers, C.fnName);
   P.setPreservedDimensions(C);
   P.initFromModule(M);
+  if (InitReject)
+    *InitReject = P.preservedInitReject();
   FunctionAnalysisManager AM;
   for (Function &F : M)
     if (!F.isDeclaration())
       P.run(F, AM);
   EXPECT_FALSE(verifyModule(M, &errs()));
+  if (Rejects)
+    Rejects->assign(P.preservedRejects().begin(), P.preservedRejects().end());
+}
+
+static unsigned tallyOf(
+    const std::vector<std::pair<const char *, unsigned>> &Tally,
+    const char *Reason) {
+  for (const auto &Slot : Tally)
+    if (std::strcmp(Slot.first, Reason) == 0)
+      return Slot.second;
+  return 0;
 }
 
 class PreservedDimsTest : public testing::Test {
@@ -467,6 +485,87 @@ TEST_F(PreservedDimsTest, InferenceBudgetExhaustionRetainsLoads) {
   replace(*M, R, context());
   EXPECT_EQ(markedLoads(*M), 1u);
   EXPECT_FALSE(M->getFunction("f")->getArg(0)->use_empty());
+}
+
+TEST_F(PreservedDimsTest, PreservedRejectTallyClassifiesEachKeptSite) {
+  std::vector<std::pair<const char *, unsigned>> Rejects;
+  // Out-of-bounds constant element: kept, and attributed per load.
+  auto M = parse(C, R"(
+    %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 6, i32 0
+    %v = load i32, ptr %p, !ejit.period_const !7
+    ret i32 %v
+  )");
+  ASSERT_TRUE(M);
+  replace(*M, R, context(0), &Rejects);
+  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(Rejects.size(), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "untracked-element-or-out-of-bounds"), 1u);
+
+  // Registration shape mismatch: the registry array size disagrees with the
+  // module metadata.
+  PeriodArrayRegistry Wrong;
+  Wrong.registerArray("cell", "cfg", Data, 5);
+  auto N = parse(C, R"(
+    %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %cell, i32 0
+    %v = load i32, ptr %p, !ejit.period_const !7
+    ret i32 %v
+  )");
+  ASSERT_TRUE(N);
+  replace(*N, Wrong, context(), &Rejects);
+  EXPECT_EQ(markedLoads(*N), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "registration-shape-mismatch"), 1u);
+
+  // No dimensions at all: the witness eligibility has no period to track.
+  auto O = parse(C, R"(
+    %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %cell, i32 0
+    %v = load i32, ptr %p, !ejit.period_const !7
+    ret i32 %v
+  )");
+  ASSERT_TRUE(O);
+  auto NoDims = context();
+  NoDims.dimensions.clear();
+  replace(*O, R, NoDims, &Rejects);
+  EXPECT_EQ(markedLoads(*O), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "no-eligible-pointer-root"), 1u);
+
+  // A fully folded module leaves the tally empty and unmarked loads never
+  // enter it.
+  auto F = parse(C, DynamicBody);
+  ASSERT_TRUE(F);
+  replace(*F, R, context(), &Rejects);
+  EXPECT_EQ(markedLoads(*F), 0u);
+  EXPECT_TRUE(Rejects.empty());
+}
+
+TEST_F(PreservedDimsTest, PreservedInitRejectExposesSilentBails) {
+  std::vector<std::pair<const char *, unsigned>> Rejects;
+  const char *Init = "unset";
+  // Function-budget bail: a module with 257 functions never seeds the value
+  // environment, and every marked load lands outside the (empty) closure.
+  std::string Extra;
+  for (unsigned I = 0; I != 256; ++I)
+    Extra += "declare void @unused" + std::to_string(I) + "()\n";
+  auto M = parse(C, DynamicBody, Extra);
+  ASSERT_TRUE(M);
+  replace(*M, R, context(), &Rejects, &Init);
+  EXPECT_STREQ(Init, "module-exceeds-function-budget");
+  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "outside-preserved-closure"), 1u);
+
+  // Dimension-count bail: more dims than EJIT_ICACHE_MAX_DIMS.
+  auto N = parse(C, R"(
+    %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %cell, i32 0
+    %v = load i32, ptr %p, !ejit.period_const !7
+    ret i32 %v
+  )");
+  ASSERT_TRUE(N);
+  auto Spec = context();
+  Spec.dimensions.push_back({"d3", 0});
+  Spec.dimensions.push_back({"d4", 0});
+  Spec.dimensions.push_back({"d5", 0});
+  replace(*N, R, Spec, &Rejects, &Init);
+  EXPECT_STREQ(Init, "context-invalid");
+  EXPECT_EQ(markedLoads(*N), 1u);
 }
 
 TEST_F(PreservedDimsTest, FreeDimWitnessIsLoadOnlyNotACallProof) {

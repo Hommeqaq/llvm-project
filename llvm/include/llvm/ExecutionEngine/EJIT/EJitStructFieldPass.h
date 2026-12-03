@@ -130,6 +130,17 @@ public:
 
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 
+  /// Per-run histogram of why authorized preserved-dimension loads were kept.
+  /// Unconditionally maintained (any build configuration) so tests can verify
+  /// attribution without EJIT_DIAG_ENABLE; printing stays diag-gated in run().
+  ArrayRef<std::pair<const char *, unsigned>> preservedRejects() const {
+    return PreservedRejects_;
+  }
+
+  /// The module-level reason initPreservedDimensions bailed, or nullptr when
+  /// the value environment was seeded. Sticky until the next initFromModule.
+  const char *preservedInitReject() const { return PreservedInitReject_; }
+
 private:
 #ifdef EJIT_SRE_PGO_BRANCH_AUDIT
   template <typename ModuleT, typename OnLoad>
@@ -147,6 +158,9 @@ private:
   EJitFreeDimAssumptions preservedArgs_;
   EJitFreeDimAssumptions preservedLoadArgs_;
   SmallPtrSet<const Function *, 16> preservedFunctions_;
+  SmallVector<std::pair<const char *, unsigned>, 24> PreservedRejects_;
+  const char *PreservedInitReject_ = nullptr;
+  void recordPreservedReject(const char *Reason);
   std::optional<uint8_t> preservedInstance(StringRef Period) const;
   void initPreservedDimensions(Module &M);
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);

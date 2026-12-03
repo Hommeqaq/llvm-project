@@ -130,6 +130,8 @@ void EJitStructFieldPass::initFromModule(Module &M) {
                   "gvPeriod=%zu periodConstField=%zu",
                   M.getName().str().c_str(), M.global_size(), gvPeriodMap_.size(),
                   periodConstFieldMap_.size());
+  if (PreservedInitReject_)
+    EJIT_DIAG_DEBUG("  preserved inference OFF: %s", PreservedInitReject_);
 #endif
 }
 
@@ -2457,6 +2459,17 @@ static void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
 }
 #endif
 
+void EJitStructFieldPass::recordPreservedReject(const char *Reason) {
+  // The distinct-reason count is bounded by the call sites of this helper,
+  // so the tally can never outgrow its inline capacity.
+  for (auto &Slot : PreservedRejects_)
+    if (Slot.first == Reason) {
+      ++Slot.second;
+      return;
+    }
+  PreservedRejects_.push_back({Reason, 1});
+}
+
 // Dimension identities are evaluator facts, never substitutions in live IR.
 void EJitStructFieldPass::setPreservedDimensions(
     const SpecializationContext &Ctx) {
@@ -2490,23 +2503,45 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
   preservedLoadArgs_.phiInputs.clear();
   preservedLoadArgs_.hasLocalMarkers = false;
   preservedFunctions_.clear();
-  if (!preserveDimensions_ || !preservedContextValid_)
+  PreservedInitReject_ = nullptr;
+  if (!preserveDimensions_)
     return;
+  if (!preservedContextValid_) {
+    PreservedInitReject_ = "context-invalid";
+    return;
+  }
 
   // Cold-path inference has a finite budget. Exhaustion retains the loads;
   // it must never re-enable legacy whole-parameter/pointer-base replacement.
   constexpr unsigned MaxFunctions = 256, MaxCalls = 4096, MaxArgs = 1024;
   Function *Root = M.getFunction(boundRootFunction_);
-  if (!Root || Root->isDeclaration() || !Root->use_empty() ||
-      preservedDimensions_.size() > EJIT_ICACHE_MAX_DIMS ||
-      M.size() > MaxFunctions)
+  if (!Root) {
+    PreservedInitReject_ = "no-root-function";
     return;
+  }
+  if (Root->isDeclaration()) {
+    PreservedInitReject_ = "root-declaration";
+    return;
+  }
+  if (!Root->use_empty()) {
+    PreservedInitReject_ = "root-referenced";
+    return;
+  }
+  if (preservedDimensions_.size() > EJIT_ICACHE_MAX_DIMS ||
+      M.size() > MaxFunctions) {
+    PreservedInitReject_ = "module-exceeds-function-budget";
+    return;
+  }
   MDNode *MD = Root->getMetadata(MD_EJIT_METADATA);
-  if (!hasMDStringEntry(MD, TAG_EJIT_ENTRY))
+  if (!hasMDStringEntry(MD, TAG_EJIT_ENTRY)) {
+    PreservedInitReject_ = "missing-entry-tag";
     return;
+  }
   for (const auto &Dim : preservedDimensions_)
-    if (Dim.first.empty() || !preservedInstance(Dim.first))
+    if (Dim.first.empty() || !preservedInstance(Dim.first)) {
+      PreservedInitReject_ = "period-instance-unresolved";
       return;
+    }
 
   DenseMap<const Function *, SmallVector<CallBase *, 4>> Callers;
   SmallVector<CallBase *, 32> Calls;
@@ -2514,14 +2549,18 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
-    if (F.arg_size() > MaxArgs - NumArgs)
+    if (F.arg_size() > MaxArgs - NumArgs) {
+      PreservedInitReject_ = "argument-budget";
       return;
+    }
     NumArgs += F.arg_size();
     for (BasicBlock &BB : F)
       for (Instruction &I : BB)
         if (auto *CB = dyn_cast<CallBase>(&I)) {
-          if (Calls.size() == MaxCalls)
+          if (Calls.size() == MaxCalls) {
+            PreservedInitReject_ = "call-budget";
             return;
+          }
           Calls.push_back(CB);
           if (Function *Callee = getDirectCallee(*CB))
             Callers[Callee].push_back(CB);
@@ -2542,6 +2581,7 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
     auto *Idx = mdconst::dyn_extract<ConstantInt>(Sub->getOperand(2));
     if (!Period || !Idx || Idx->getValue().getActiveBits() > 32 ||
         Idx->getZExtValue() >= Root->arg_size()) {
+      PreservedInitReject_ = "dim-metadata-malformed";
       preservedArgs_.values.clear();
       return;
     }
@@ -2554,6 +2594,7 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
         freeDimAssumptions_.values.count(Arg) ||
         APInt(8, *Instance).getActiveBits() >
             Arg->getType()->getIntegerBitWidth()) {
+      PreservedInitReject_ = "dim-argument-conflict";
       preservedArgs_.values.clear();
       return;
     }
@@ -2611,6 +2652,7 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
         bool Valid = !Callers[F].empty();
         for (CallBase *CB : Callers[F]) {
           if (!EdgeEvaluationsLeft) {
+            PreservedInitReject_ = "edge-proof-budget";
             preservedArgs_.values.clear();
             preservedFunctions_.clear();
             return;
@@ -2784,8 +2826,10 @@ EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     }
     Eligible.insert({GV, Info});
   }
-  if (Eligible.empty())
+  if (Eligible.empty()) {
+    recordPreservedReject("no-eligible-pointer-root");
     return nullptr;
+  }
 
   PreservedPointerWitness Witness{preservedArgs_.values, preservedDimensions_};
   const Value *Base = LI->getPointerOperand();
@@ -2800,23 +2844,31 @@ EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
   if (const auto *Pointer = dyn_cast<LoadInst>(Base)) {
     const uint16_t One = 1;
     const bool HostLittle = *reinterpret_cast<const uint8_t *>(&One) != 0;
-    if (DL.isLittleEndian() != HostLittle)
+    if (DL.isLittleEndian() != HostLittle) {
+      recordPreservedReject("witness-endian-mismatch");
       return nullptr;
+    }
     const auto *GV = dyn_cast<GlobalVariable>(Pointer->getPointerOperand());
     if (!Pointer->isSimple() || !Pointer->getType()->isPointerTy() ||
         Pointer->getType()->getPointerAddressSpace() != 0 || !GV ||
-        !Eligible.count(GV))
+        !Eligible.count(GV)) {
+      recordPreservedReject("witness-root-not-registered");
       return nullptr;
+    }
     const auto &Info = Eligible.find(GV)->second;
     void *Slot = Info.isArray
                      ? registry_.getArrayInfo(GV->getName().str())->baseAddr
                      : registry_.getStaticVarAddr(GV->getName().str());
-    if (!Slot)
+    if (!Slot) {
+      recordPreservedReject("witness-null-pointee");
       return nullptr;
+    }
     void *Pointee = nullptr;
     std::memcpy(&Pointee, Slot, sizeof(Pointee));
-    if (!Pointee)
+    if (!Pointee) {
+      recordPreservedReject("witness-null-pointee");
       return nullptr;
+    }
     Witness.root = Pointer;
     Witness.address = reinterpret_cast<uintptr_t>(Pointee);
     GVPeriodMap Own;
@@ -2824,25 +2876,38 @@ EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     // Validate our own root without reading: another registration may still
     // veto this address. The full-map check below performs the only read.
     if (!findPeriodAbsoluteAddress(LI, *Root, Own, periodConstFieldMap_,
-                                   registry_, DL, preservedLoadArgs_, &Witness))
+                                   registry_, DL, preservedLoadArgs_,
+                                   &Witness)) {
+      recordPreservedReject("witness-own-root-vetoed");
       return nullptr;
+    }
   }
   // Only the scalar load result is replaced. The pointer load and every live
   // address/store/call use retain the original dimension arguments.
-  return tryReplacePeriodAbsoluteAddress(LI, *Root, Eligible,
-                                         periodConstFieldMap_, registry_, DL,
-                                         preservedLoadArgs_, &Witness);
+  Constant *C = tryReplacePeriodAbsoluteAddress(LI, *Root, Eligible,
+                                                periodConstFieldMap_, registry_,
+                                                DL, preservedLoadArgs_,
+                                                &Witness);
+  if (!C)
+    recordPreservedReject("witness-candidate-rejected");
+  return C;
 }
 
 Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
                                                        const DataLayout &DL) {
-  auto Reject = [](const char *Reason) -> Constant * {
-    (void)Reason;
+  auto Reject = [this](const char *Reason) -> Constant * {
+    recordPreservedReject(Reason);
     EJIT_DIAG_VERBOSE("preserved-dim load kept: %s", Reason);
     return nullptr;
   };
-  if (!preservedFunctions_.count(LI->getFunction()) || LI->isVolatile() ||
-      LI->isAtomic())
+  if (!preservedFunctions_.count(LI->getFunction())) {
+    // Only marker-carrying loads are attributed: the field-map fallback is
+    // itself a walk, and unmarked loads must stay outside the tally.
+    if (LI->hasMetadata(MD_EJIT_PERIOD_CONST))
+      recordPreservedReject("outside-preserved-closure");
+    return nullptr;
+  }
+  if (LI->isVolatile() || LI->isAtomic())
     return nullptr;
   bool Authorized =
       isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_);
@@ -2859,18 +2924,24 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
   auto Address =
       getPreservedOffset(LI->getPointerOperand(), DL, preservedLoadArgs_);
   if (!Address) {
+    // A witness-path rejection records its own specific reason; do not also
+    // count the generic one (and double-attribute the load).
+    const size_t Tallied = PreservedRejects_.size();
     if (Constant *C = tryReplacePreservedPointerLoad(LI, DL))
       return C;
-    return Reject("unknown-or-unbounded-address");
+    if (PreservedRejects_.size() == Tallied)
+      return Reject("unknown-or-unbounded-address");
+    return nullptr;
   }
   const uint64_t Offset = Address->second;
   const uint64_t Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
 
   if (const auto *GV = dyn_cast<GlobalVariable>(Address->first)) {
     auto It = gvPeriodMap_.find(GV);
-    if (It == gvPeriodMap_.end() ||
-        !isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_))
-      return nullptr;
+    if (It == gvPeriodMap_.end())
+      return Reject("gv-not-period-registered");
+    if (!isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_))
+      return Reject("gv-authorization-fallback-miss");
     const GVPeriodInfo &Info = It->second;
     auto Instance = preservedInstance(Info.periodName);
     if (!Instance)
@@ -2916,7 +2987,7 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
   const auto *Arg = dyn_cast<Argument>(Address->first);
   Function *Root = LI->getModule()->getFunction(boundRootFunction_);
   if (!Arg || !Root)
-    return nullptr;
+    return Reject("untracked-bound-root");
   for (const BoundPointerState &State : boundStates_) {
     auto It = State.boundArguments.find(Arg);
     if (It == State.boundArguments.end())
@@ -2951,11 +3022,11 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
         !isBoundPeriodConstLoad(LI, State.boundArguments,
                                 State.periodConstFields, DL,
                                 preservedLoadArgs_))
-      return nullptr;
+      return Reject("bound-view-rejected");
     return readPreservedConstant(State.view.rawPtr, Size->getZExtValue(),
                                  It->second + Offset, Ty, DL);
   }
-  return nullptr;
+  return Reject("no-bound-state-matched");
 }
 
 PreservedAnalyses
@@ -2969,6 +3040,9 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 
   assert(mapsBuilt_ && "EJitStructFieldPass::initFromModule() must be "
                        "called before run()");
+  // The reject tally is per run() invocation (one function), so each entry in
+  // the module walk reports its own attribution.
+  PreservedRejects_.clear();
 
   const DataLayout &DL = M->getDataLayout();
 
@@ -3163,6 +3237,13 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
     EJIT_DIAG_VERBOSE("  loads total=%zu period_const=%zu replaced=%zu",
                       totalLoads, periodConstLoads,
                       Roots.size() + replacements.size());
+    if (preserveDimensions_ && !PreservedRejects_.empty()) {
+      std::string Reasons;
+      for (const auto &Slot : PreservedRejects_)
+        Reasons += (Reasons.empty() ? "" : ",") +
+                   std::string(Slot.first) + ":" + std::to_string(Slot.second);
+      EJIT_DIAG_VERBOSE("  preserved kept-reasons %s", Reasons.c_str());
+    }
   }
 #endif
   LLVM_DEBUG(if (changed) dbgs() << "ejit-struct-field: replaced "
