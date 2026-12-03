@@ -159,6 +159,7 @@ private:
   EJitFreeDimAssumptions preservedLoadArgs_;
   SmallPtrSet<const Function *, 16> preservedFunctions_;
   SmallVector<std::pair<const char *, unsigned>, 24> PreservedRejects_;
+  unsigned PreservedRejectEvents_ = 0;
   const char *PreservedInitReject_ = nullptr;
   void recordPreservedReject(const char *Reason);
   std::optional<uint8_t> preservedInstance(StringRef Period) const;

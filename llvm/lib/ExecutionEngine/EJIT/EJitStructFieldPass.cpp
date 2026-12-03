@@ -2469,6 +2469,7 @@ static void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
 void EJitStructFieldPass::recordPreservedReject(const char *Reason) {
   // The distinct-reason count is bounded by the call sites of this helper,
   // so the tally can never outgrow its inline capacity.
+  ++PreservedRejectEvents_;
   for (auto &Slot : PreservedRejects_)
     if (Slot.first == Reason) {
       ++Slot.second;
@@ -2941,11 +2942,12 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
       getPreservedOffset(LI->getPointerOperand(), DL, preservedLoadArgs_);
   if (!Address) {
     // A witness-path rejection records its own specific reason; do not also
-    // count the generic one (and double-attribute the load).
-    const size_t Tallied = PreservedRejects_.size();
+    // count the generic one (and double-attribute the load). Reusing an
+    // already-tallied reason does not grow the tally, so compare events.
+    const unsigned Tallied = PreservedRejectEvents_;
     if (Constant *C = tryReplacePreservedPointerLoad(LI, DL))
       return C;
-    if (PreservedRejects_.size() == Tallied)
+    if (PreservedRejectEvents_ == Tallied)
       return Reject("unknown-or-unbounded-address");
     return nullptr;
   }
