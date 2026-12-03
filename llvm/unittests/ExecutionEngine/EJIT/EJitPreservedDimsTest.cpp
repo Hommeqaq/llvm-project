@@ -568,6 +568,102 @@ TEST_F(PreservedDimsTest, PreservedInitRejectExposesSilentBails) {
   EXPECT_EQ(markedLoads(*N), 1u);
 }
 
+TEST_F(PreservedDimsTest, StaticPeriodScalarFoldsInPreservedMode) {
+  uint32_t Value = 7;
+  R.registerStaticVar("svar", &Value);
+  const std::string IR = std::string(R"(
+    target datalayout = "e-m:e-i64:64-i128:128-n32:64-S128"
+    @svar = external global i32, !ejit.metadata !10
+    define i32 @f(i64 %cell, i64 %trp, i32 %x) !ejit.metadata !3 {
+      %v = load i32, ptr @svar, !ejit.period_const !7
+      call void @observe(i64 %cell, i64 %trp)
+      ret i32 %v
+    }
+    declare void @observe(i64, i64)
+    !10 = !{!11, !12}
+    !11 = !{!"ejit_group", !"static"}
+    !12 = !{!"ejit_period_const_field", i64 0}
+  )") + Metadata;
+  auto M = parseIR(C, IR);
+  ASSERT_TRUE(M);
+  std::vector<std::pair<const char *, unsigned>> Rejects;
+  replace(*M, R, context(), &Rejects);
+  EXPECT_EQ(markedLoads(*M), 0u);
+  EXPECT_TRUE(Rejects.empty());
+  auto *Ret = cast<ReturnInst>(M->getFunction("f")->back().getTerminator());
+  auto *V = dyn_cast<ConstantInt>(Ret->getReturnValue());
+  ASSERT_NE(V, nullptr);
+  EXPECT_EQ(V->getZExtValue(), 7u);
+  // The dimensions stay live inputs.
+  CallBase *Call = nullptr;
+  for (Instruction &I : instructions(M->getFunction("f")))
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      Call = CB;
+  ASSERT_NE(Call, nullptr);
+  EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
+  EXPECT_EQ(Call->getArgOperand(1), M->getFunction("f")->getArg(1));
+}
+
+TEST_F(PreservedDimsTest, StaticPeriodBypassBoundariesStayRejected) {
+  uint32_t Value = 7;
+  R.registerStaticVar("cellvar", &Value);
+  R.registerStaticVar("slicevar", &Value);
+  R.registerStaticVar("cellzero", &Value);
+  auto ScalarIR = [](const char *GV, const char *Period) {
+    return std::string(R"(
+      target datalayout = "e-m:e-i64:64-i128:128-n32:64-S128"
+      @)") + GV +
+           R"( = external global i32, !ejit.metadata !10
+      define i32 @f(i64 %cell, i64 %trp, i32 %x) !ejit.metadata !3 {
+        %v = load i32, ptr @)" + GV +
+           R"(, !ejit.period_const !7
+        ret i32 %v
+      }
+      !10 = !{!11, !12}
+      !11 = !{!"ejit_group", !")" + Period +
+           R"("}
+      !12 = !{!"ejit_period_const_field", i64 0}
+    )" + Metadata;
+  };
+  std::vector<std::pair<const char *, unsigned>> Rejects;
+  // A real period on a scalar at a nonzero instance stays rejected.
+  auto A = parseIR(C, ScalarIR("cellvar", "cell"));
+  ASSERT_TRUE(A);
+  replace(*A, R, context(2), &Rejects);
+  EXPECT_EQ(markedLoads(*A), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "untracked-static-instance"), 1u);
+  // A period the request does not track stays rejected.
+  auto B = parseIR(C, ScalarIR("slicevar", "slice"));
+  ASSERT_TRUE(B);
+  replace(*B, R, context(), &Rejects);
+  EXPECT_EQ(markedLoads(*B), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "missing-lifecycle-dependency"), 1u);
+  // The bypass does not narrow the existing cell@0 static semantics.
+  auto C0 = parseIR(C, ScalarIR("cellzero", "cell"));
+  ASSERT_TRUE(C0);
+  replace(*C0, R, context(0), &Rejects);
+  EXPECT_EQ(markedLoads(*C0), 0u);
+  EXPECT_TRUE(Rejects.empty());
+  // An indexed static has no element selector: still rejected.
+  const std::string Indexed = std::string(R"(
+    target datalayout = "e-m:e-i64:64-i128:128-n32:64-S128"
+    @idxvar = external global [4 x i32], !ejit.metadata !10
+    define i32 @f(i64 %cell, i64 %trp, i32 %x) !ejit.metadata !3 {
+      %p = getelementptr [4 x i32], ptr @idxvar, i64 0, i64 0
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+    !10 = !{!11, !12}
+    !11 = !{!"ejit_group_indexed", !"static", i32 4}
+    !12 = !{!"ejit_period_const_field", i64 0}
+  )") + Metadata;
+  auto D = parseIR(C, Indexed);
+  ASSERT_TRUE(D);
+  replace(*D, R, context(), &Rejects);
+  EXPECT_EQ(markedLoads(*D), 1u);
+  EXPECT_EQ(tallyOf(Rejects, "missing-lifecycle-dependency"), 1u);
+}
+
 TEST_F(PreservedDimsTest, FreeDimWitnessIsLoadOnlyNotACallProof) {
   auto M = parseIR(C, std::string(R"(
     target datalayout = "e-m:e-i64:64-i128:128-n32:64-S128"

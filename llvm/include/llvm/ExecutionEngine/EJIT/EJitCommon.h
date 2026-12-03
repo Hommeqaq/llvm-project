@@ -74,6 +74,12 @@ constexpr const char *TAG_EJIT_GROUP_INDEXED = "ejit_group_indexed";
 constexpr const char *TAG_EJIT_GROUP = "ejit_group";
 constexpr const char *TAG_EJIT_PERIOD_CONST_FIELD = "ejit_period_const_field";
 
+// The built-in static period: a period name carrying no dimension argument,
+// so the registration itself pins the single instance. Scalar vars declared
+// with this period fold at the registered address in preserved-dimension mode
+// without a lifecycle dependency on the request's dimensions.
+constexpr StringRef kEJitStaticPeriod = "static";
+
 // PASS1 records the process-unique AOT wrapper symbol for local ejit_entry
 // functions on the embedded-bitcode clone. The JIT uses it only when that
 // entry is externalized as a nested specialization boundary; compiling the

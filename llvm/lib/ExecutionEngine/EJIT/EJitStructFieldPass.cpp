@@ -2944,8 +2944,14 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
       return Reject("gv-authorization-fallback-miss");
     const GVPeriodInfo &Info = It->second;
     auto Instance = preservedInstance(Info.periodName);
-    if (!Instance)
-      return Reject("missing-lifecycle-dependency");
+    if (!Instance) {
+      // Built-in static period: no dimension argument exists to track, and
+      // the instance-0 requirement below is the registration's own contract.
+      // An indexed static still needs an element selector it cannot have.
+      if (Info.isArray || Info.periodName != kEJitStaticPeriod)
+        return Reject("missing-lifecycle-dependency");
+      Instance = uint8_t(0);
+    }
     unsigned PeriodTags = 0;
     for (const MDOperand &Op : GV->getMetadata(MD_EJIT_METADATA)->operands())
       if (auto *Sub = dyn_cast<MDNode>(Op.get()))
