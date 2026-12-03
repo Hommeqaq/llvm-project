@@ -2,17 +2,33 @@ set(LLVM_LINK_COMPONENTS
   Analysis
   AsmPrinter
   AsmParser
+  BitReader
+  BitWriter
   CodeGen
   Core
   EmbeddedJIT
   EJIT
   ExecutionEngine
   Instrumentation
+  # EJitLinkOptimizationPluginTest.cpp references jitlink symbols directly;
+  # a shared-library link needs the DSO named explicitly, not only via
+  # libLLVMOrcJIT.so / libLLVMEJIT.so DT_NEEDED entries. The same direct-DSO
+  # rule applies to the pass/pipeline/bitcode APIs the test sources use
+  # themselves (SimplifyCFG in EJitLocalFreeDimTest, vectorizers in
+  # EJitVpPipelineTest, bitcode round-trips in EJitPointerPeriodTest).
+  ipo
+  JITLink
   OrcJIT
   Passes
+  ScalarOpts
   ProfileData
   Support
   TargetParser
+  TransformUtils
+  Vectorize
+  # EJitPointerPeriodTest.cpp calls the native TargetMC init directly.
+  native
+  nativecodegen
   )
 
 add_llvm_unittest(EJITTests

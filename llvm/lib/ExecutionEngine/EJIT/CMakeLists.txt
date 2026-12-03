@@ -164,6 +164,24 @@ add_llvm_component_library(LLVMEJIT
   # ExecutionEngine is not listed — it's already pulled by OrcJIT.
 )
 
+# BUILD_SHARED_LIBS builds link libLLVMEJIT.so with -z,defs: every symbol the
+# EJIT objects reference (PassBuilder/SCCP/vectorizers/IPSCCP from the
+# optimizer, runFinalizeActions from the code-pool memory manager, Triple from
+# the diagnostics) must resolve at the .so link. The component closure above
+# deliberately omits these, so link the libraries directly. Static/product
+# builds are untouched: the lipo pipeline and the ejit_minimal fat archive use
+# their own manual library lists.
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(LLVMEJIT PRIVATE
+    LLVMPasses
+    LLVMScalarOpts
+    LLVMVectorize
+    LLVMipo
+    LLVMTargetParser
+    LLVMOrcShared
+    )
+endif()
+
 if(EJIT_EXPERIMENTAL_PRESERVED_DIMS)
   target_compile_definitions(LLVMEJIT PRIVATE EJIT_EXPERIMENTAL_PRESERVED_DIMS)
 endif()
