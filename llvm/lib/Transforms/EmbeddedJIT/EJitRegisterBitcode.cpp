@@ -65,19 +65,20 @@ extern cl::opt<unsigned> EJitExternalizeMinInsts;
 static cl::opt<std::string> EJitMultiVersionFuncs(
     "ejit-multi-version-funcs",
     cl::desc("Newline-separated exact linkage names selecting EJIT "
-             "multi-version entries; other entries use traditional specialization"),
+             "multi-version entries; other entries preserve runtime "
+             "dimensions and attempt representative sharing"),
     cl::value_desc("filename"), cl::init(""));
 
 namespace {
 struct EntryVersionPolicy {
   bool Explicit = false;
-  StringSet<> Selected;
+  StringSet<> Listed;
 
   unsigned get(StringRef Name) const {
     if (!Explicit)
       return EJIT_VERSION_POLICY_INHERIT;
-    return Selected.contains(Name) ? EJIT_VERSION_POLICY_SELECTED
-                                   : EJIT_VERSION_POLICY_TRADITIONAL;
+    return Listed.contains(Name) ? EJIT_VERSION_POLICY_TRADITIONAL
+                                 : EJIT_VERSION_POLICY_SELECTED;
   }
 };
 } // namespace
@@ -122,7 +123,7 @@ static EntryVersionPolicy readEntryVersionPolicy() {
                              ": malformed function name; expected an exact "
                              "linkage name",
                          /*gen_crash_diag=*/false);
-    Policy.Selected.insert(Name);
+    Policy.Listed.insert(Name);
   }
   return Policy;
 }

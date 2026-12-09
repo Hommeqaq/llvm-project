@@ -2,16 +2,17 @@
 
 ## Purpose
 
-Test dimension-preserving compilation and representative sharing on a selected
-set of entry functions while other entries use ordinary per-instance
-specialization. Existing initialization APIs and AOT wrappers do not change.
+Let a selected set of entry functions specialize per dimension combination
+(multi-version, dimensions folded into the IR) while other entries keep
+dimension-preserving compilation and representative sharing. Existing
+initialization APIs and AOT wrappers do not change.
 
 ## Usage
 
 Compile every relevant translation unit with the same allowlist:
 
 ```sh
-clang ... -mllvm -ejit-multi-version-funcs=merge-functions.cfg
+clang ... -mllvm -ejit-multi-version-funcs=multi-version.cfg
 ```
 
 ```text
@@ -19,6 +20,10 @@ clang ... -mllvm -ejit-multi-version-funcs=merge-functions.cfg
 ProcessCell
 UpdateTrp
 ```
+
+Listed entries compile one specialized version per dimension combination and
+never join representative groups; unlisted entries preserve runtime dimension
+arguments and attempt exact final-T2 hash sharing.
 
 Whitespace, blank lines and full-line comments are allowed. Duplicate names are
 harmless. C names normally match the source name; C++ names use their mangled
@@ -28,19 +33,23 @@ functions as EJIT entries. A shared list can contain names defined in other TUs.
 | Initialization | Listed entry | Unlisted entry |
 | --- | --- | --- |
 | `ejit_init_pgo` | Ordinary specialization | Ordinary specialization |
-| `ejit_init_pgo_preserved` | Preserve dimension arguments; no sharing | Ordinary specialization |
-| `ejit_init_representative` | Preserve dimensions and attempt representative sharing | Ordinary specialization; no representative admission |
+| `ejit_init_pgo_preserved` | Ordinary specialization | Preserve dimension arguments; no sharing |
+| `ejit_init_representative` | Ordinary specialization; no representative admission | Preserve dimensions and attempt representative sharing |
 
-The list limits the existing mode; it does not turn an ordinary initialization
-into a merging mode. Both routes retain their normal online PGO lifecycle,
-including the configured sample quota (normally 64) and T2 publication.
+The list carves multi-version entries out of the existing mode; it does not add
+merging to an ordinary initialization. Both routes retain their normal online PGO
+lifecycle, including the configured sample quota (normally 64) and T2 publication.
 
 Without this option, all entries inherit the existing initialization policy.
-An explicitly supplied empty file selects no entries, so all entries use the
-ordinary path. An unreadable file is a compiler error, never an implicit empty
-or all-functions list. Rebuild affected product objects when the list changes;
-relinking the EJIT library alone cannot change their embedded policies. Apply
-the option consistently: an object built without it keeps legacy inheritance.
+An explicitly supplied empty file selects no entries, so every entry uses the
+init-selected path; routing matches the no-option behavior, but the emitted
+policy records still change the shared-core registration fingerprint, so keep
+every core built with the same list file. An unreadable file is a
+compiler error, never an implicit empty or all-functions list. Rebuild affected
+product objects when the list changes; relinking the EJIT library alone cannot
+change their embedded policies. Apply the option consistently: a list entry is
+only pinned when its defining TU was compiled with the option, so an object
+built without it leaves its entries on the init-selected route.
 
 ## Registration and Linking
 
@@ -75,11 +84,11 @@ deployment. Objects built without the new option retain their former behavior.
 
 ## Routing Requirements
 
-- Unlisted entries must bypass representative candidate grouping, not merely
+- Listed entries must bypass representative candidate grouping, not merely
   decline final sharing after paying candidate or member wait costs.
-- Unlisted entries must use the ordinary optimizer, including replacement of
+- Listed entries must use the ordinary optimizer, including replacement of
   cell/TRP arguments by the requested instance values.
-- Listed entries must retain the existing preserved/representative semantics,
+- Unlisted entries must retain the existing preserved/representative semantics,
   including value-based eligibility and independent fallback when appropriate.
 - Both routes share the existing worker, request/cache infrastructure, T1 quota,
   code pools, publication and invalidation mechanisms.
@@ -89,12 +98,22 @@ deployment. Objects built without the new option retain their former behavior.
 
 Verify absent/empty/mixed/invalid lists, duplicate and cross-TU names, constructor
 and static registration, multiple object linking with section GC, policy
-conflicts and shared-core fingerprint mismatch. Run mixed selected/traditional
+conflicts and shared-core fingerprint mismatch. Run mixed multi-version/preserved
 entries across multiple cell/TRP values through actual 64-sample T1 completion
 and T2 publication. Check generated IR as well as output and sharing counters:
-traditional entry arguments specialize, selected entry arguments remain live,
-and unlisted entries create no representative groups. Include big-endian runtime
+listed entry arguments specialize, unlisted entry arguments remain live,
+and listed entries create no representative groups. Include big-endian runtime
 compilation and lipo symbol retention checks before board testing.
+
+## Direction change (2026-12-09)
+
+The original implementation on `codex/pr282-selective-multi-version` selected
+listed entries for the preserved/representative route and left unlisted entries
+on ordinary specialization. Branch `ejit_pr286_invert` flips that mapping: the
+list now names the multi-version (ordinary-specialization) entries. Only the
+frontend mapping in `EJitRegisterBitcode.cpp` changes; the runtime consumes
+policy values and is direction-agnostic. The sections above describe the
+inverted direction.
 
 ## Validation (2026-12-08)
 

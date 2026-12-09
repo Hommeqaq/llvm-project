@@ -42,11 +42,11 @@ for mode in range(3):
 __attribute__((ejit_entry)) int foo() { return 1; }
 __attribute__((ejit_entry)) int bar() { return 2; }
 #--- smoke-b.c
-__attribute__((ejit_entry)) int c_selected(void) { return 3; }
-__attribute__((ejit_entry)) int c_ordinary(void) { return 4; }
+__attribute__((ejit_entry)) int c_multiversion(void) { return 3; }
+__attribute__((ejit_entry)) int c_preserved(void) { return 4; }
 #--- smoke.cfg
 _Z3foov
-c_selected
+c_multiversion
 entry_in_another_tu
 #--- empty.cfg
 
@@ -64,12 +64,12 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 extern int strcmp(const char *, const char *);
 extern int puts(const char *);
-static const char *names[] = {"_Z3foov", "_Z3barv", "c_selected", "c_ordinary"};
+static const char *names[] = {"_Z3foov", "_Z3barv", "c_multiversion", "c_preserved"};
 static unsigned counts[4], bitcodes, errors;
 void ejit_register_version_policy(const char *name, uint32_t policy) {
   for (unsigned i = 0; i < 4; ++i) {
     if (strcmp(name, names[i])) continue;
-    unsigned expected = MODE == 1 && (i == 0 || i == 2) ? 2 : 1;
+    unsigned expected = MODE == 1 && (i == 0 || i == 2) ? 1 : 2;
     if (MODE == 0 || policy != expected) ++errors;
     ++counts[i];
     return;
