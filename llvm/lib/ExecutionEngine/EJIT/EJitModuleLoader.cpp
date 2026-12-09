@@ -62,6 +62,17 @@ uint64_t EJitModuleLoader::versionPolicyFingerprint() const {
   return Hash ? Hash : 1;
 }
 
+std::vector<std::pair<std::string, uint32_t>>
+EJitModuleLoader::versionPoliciesByName() const {
+  std::vector<std::pair<std::string, uint32_t>> Out;
+  Out.reserve(versionPolicies_.size());
+  for (const auto &KV : versionPolicies_)
+    Out.emplace_back(KV.second.funcName, KV.second.policy);
+  std::sort(Out.begin(), Out.end(),
+            [](const auto &A, const auto &B) { return A.first < B.first; });
+  return Out;
+}
+
 bool EJitModuleLoader::registerBitcode(const std::string &funcName,
                                        const uint8_t *data, size_t size) {
   // Reject malformed payloads up front; the caller propagates the failure to

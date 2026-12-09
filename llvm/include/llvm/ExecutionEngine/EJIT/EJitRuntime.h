@@ -231,6 +231,12 @@ void ejit_register_lifecycle(const char *lifecycleName, uint32_t *slotOut);
 /// This startup-only callback does not enable merging on an ordinary init.
 void ejit_register_version_policy(const char *funcName, uint32_t policy);
 
+/// Print the compile-time multi-version list registered on this core (the
+/// -ejit-multi-version-funcs entries, in name order) through the platform
+/// log, one line per listed function. Worker-local payload; on a
+/// shared-taskpool build every core prints its own list.
+void ejit_print_version_policies(void);
+
 // Function dense-funcIndex fixup. Resolves \p funcName to its process-global
 // dense funcIndex (assigning the next free index on first sight) and writes it
 // to *slotOut, or kEJitInvalidFuncIndex when the funcIndex capacity is

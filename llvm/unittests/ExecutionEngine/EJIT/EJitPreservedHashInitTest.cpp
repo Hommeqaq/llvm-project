@@ -108,6 +108,39 @@ TEST(EJitVersionPolicyTest, FingerprintDistinguishesNamesAndPolicies) {
   EXPECT_NE(A.versionPolicyFingerprint(), C.versionPolicyFingerprint());
 }
 
+TEST(EJitVersionPolicyTest, PoliciesByNameAreSortedAndComplete) {
+  EJitModuleLoader Loader;
+  static const uint8_t Payload[] = {1};
+  ASSERT_TRUE(Loader.registerVersionPolicy("policy_zeta", EJIT_VERSION_POLICY_TRADITIONAL));
+  ASSERT_TRUE(Loader.registerVersionPolicy("policy_alpha", EJIT_VERSION_POLICY_TRADITIONAL));
+  // INHERIT functions stay absent from the printed list.
+  ASSERT_TRUE(Loader.registerBitcode("policy_inherit", Payload, sizeof(Payload)));
+  auto Policies = Loader.versionPoliciesByName();
+  ASSERT_EQ(Policies.size(), 2u);
+  EXPECT_EQ(Policies[0].first, "policy_alpha");
+  EXPECT_EQ(Policies[1].first, "policy_zeta");
+  EXPECT_EQ(Policies[0].second, unsigned(EJIT_VERSION_POLICY_TRADITIONAL));
+}
+
+#if defined(EJIT_DIAG_ENABLE) && !defined(EJIT_FREESTANDING) && \
+    GTEST_HAS_STREAM_REDIRECTION
+TEST_F(EJitPreservedHashInitTest, PrintVersionPoliciesListsRegisteredEntries) {
+  ejit_register_version_policy("policy_print_b", EJIT_VERSION_POLICY_TRADITIONAL);
+  ejit_register_version_policy("policy_print_a", EJIT_VERSION_POLICY_TRADITIONAL);
+  // Selected entries are unlisted functions: never printed.
+  ejit_register_version_policy("policy_print_unlisted", EJIT_VERSION_POLICY_SELECTED);
+  ASSERT_EQ(ejit_init(&Cfg), EJIT_OK);
+  testing::internal::CaptureStdout();
+  ejit_print_version_policies();
+  std::string Out = testing::internal::GetCapturedStdout();
+  EXPECT_NE(Out.find("multi-version list (2):"), std::string::npos);
+  EXPECT_NE(Out.find("  policy_print_a"), std::string::npos);
+  EXPECT_NE(Out.find("  policy_print_b"), std::string::npos);
+  EXPECT_NE(Out.find("policy_print_a"), Out.find("policy_print_b"));
+  EXPECT_EQ(Out.find("policy_print_unlisted"), std::string::npos);
+}
+#endif
+
 TEST_F(EJitPreservedHashInitTest, PolicyCallbackRejectsConflictingCtorRecords) {
   auto &Store = EJitRegistrationStore::instance();
   Store.consume();

@@ -1563,6 +1563,14 @@ void ejit_print_registry(void) {
   gEJIT->printRegistry();
 }
 
+void ejit_print_version_policies(void) {
+  if (!gEJIT) {
+    EJIT_DIAG_RAW("print_version_policies: not initialized");
+    return;
+  }
+  gEJIT->printVersionPolicies();
+}
+
 void ejit_print_func_meta(const char *funcName) {
   if (!funcName || !funcName[0]) {
     EJIT_DIAG_RAW("print_func_meta: null/empty name");

@@ -129,6 +129,11 @@ public:
   /// funcIndex/lifecycle counts through EJIT_DIAG. For ejit_print_registry().
   void printRegistry() const;
 
+  /// Print the compile-time multi-version list (traditional-policy entries
+  /// only, name order) through EJIT_DIAG, 20 throttle ticks per line. For
+  /// ejit_print_version_policies().
+  void printVersionPolicies() const;
+
   /// Print the !ejit.metadata parsed from \p funcName's registered bitcode
   /// (ejit_entry marker, period_arr_ind slots, period arrays, period_const field
   /// offsets). For ejit_print_func_meta(). Non-const: caches func metadata.

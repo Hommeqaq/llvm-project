@@ -605,6 +605,21 @@ void EJit::printRegistry() const {
   }
 }
 
+void EJit::printVersionPolicies() const {
+  auto Policies = moduleLoader_->versionPoliciesByName();
+  size_t Listed = 0;
+  for (const auto &KV : Policies)
+    if (KV.second == EJIT_VERSION_POLICY_TRADITIONAL)
+      ++Listed;
+  EJIT_DIAG_RAW("multi-version list (%zu):", Listed);
+  for (const auto &KV : Policies) {
+    if (KV.second != EJIT_VERSION_POLICY_TRADITIONAL)
+      continue;
+    EJIT_DIAG_RAW("  %s", KV.first.c_str());
+    ejitDiagPrintThrottle(20);
+  }
+}
+
 void EJit::printFuncMeta(const std::string &funcName) {
   uint32_t idx = EJitFuncRegistry::instance().lookup(funcName);
   if (idx == kEJitInvalidFuncIndex) {

@@ -42,6 +42,9 @@ public:
   bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
   uint32_t getVersionPolicy(uint32_t funcIdx) const;
   uint64_t versionPolicyFingerprint() const;
+  /// Registered policy entries ordered by function name; INHERIT entries are
+  /// absent (the init-selected route). For ejit_print_version_policies().
+  std::vector<std::pair<std::string, uint32_t>> versionPoliciesByName() const;
 
   /// Dense-funcIndex bitcode lookup for the cache-miss path.
   Expected<StringRef> getBitcodeByFuncIdx(uint32_t funcIdx) const;
