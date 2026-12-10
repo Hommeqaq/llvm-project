@@ -58,6 +58,35 @@ struct CodePool {
   size_t used = 0;
 };
 
+/// Outcome of splitting the fixed code-pool region into near/far slices
+/// (EJIT_FIXED_CODE_POOL_FOR_T1).
+enum class EJitFixedSplitResult {
+  /// No split: the caller keeps the whole region for near; far stays dynamic.
+  NotEngaged,
+  /// Near/Far hold two disjoint sub-slices of [Base, End).
+  Engaged,
+  /// An explicit FarBound was rejected (not strictly inside a usable region,
+  /// or misaligned). A degenerate region itself yields NotEngaged instead.
+  InvalidBound,
+};
+
+struct EJitFixedRegionSplit {
+  EJitFixedSplitResult Result = EJitFixedSplitResult::NotEngaged;
+  uintptr_t NearBase = 0;
+  size_t NearSize = 0;
+  uintptr_t FarBase = 0;
+  size_t FarSize = 0;
+};
+
+/// Split [Base, End) at FarBound (0 = half split, rounded down to Align; the
+/// default engages only when each side can hold at least one PoolSize, so it
+/// never starves a slice). An explicit FarBound must lie strictly inside the
+/// region and be Align-aligned (pool bases are Align-aligned, and the split
+/// primitive requires aligned bases); slice capacity is the caller's policy.
+EJitFixedRegionSplit splitEjitFixedRegion(uintptr_t Base, uintptr_t End,
+                                          uintptr_t FarBound, size_t PoolSize,
+                                          size_t Align);
+
 /// Manages a set of 2MiB-aligned JIT code pools with bump allocation and
 /// page-granular RW->RX sealing. Not coupled to LLVM containers
 /// for the code bytes themselves; the code storage comes exclusively from the
@@ -124,6 +153,12 @@ public:
     /// allocation.
     uintptr_t fixedBase = 0;
     size_t fixedSize = 0;
+    /// Fixed mode only: carve pools from the region TAIL toward the front
+    /// (first pool ends at alignDown(fixedBase + fixedSize, poolAlign); the
+    /// unaligned tail bytes are slack, mirroring the front carve's head
+    /// slack). Used by the Tier-1 far slice so near (front) and far (tail)
+    /// pools grow toward each other and stop at the shared boundary.
+    bool fixedTailCarve = false;
     /// When true, the fixed region starts read-only (code segment, RX) and each
     /// slab is enable_rw'd before writing. Ignored unless fixedSize > 0.
     /// Default false (data-region placement, RW).
