@@ -740,6 +740,24 @@ if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL)
                  "(size is __ejit_code_end - __ejit_code_start from the linker script's .text.ejit block)")
 endif()
 
+# Pin the online-PGO Tier-1 (far) code pool to the back slice of the same fixed
+# .text.ejit region instead of dynamic SRE_MemDbgAlloc, removing the PGO
+# deployment's dependency on a dynamic debug partition. The region is split
+# half/half by default (2MiB granularity); an optional weak linker symbol
+# __ejit_code_far_start moves the boundary. Tier-1 semantics (immediate
+# seal/publish) are unchanged; far-slice exhaustion is a clean compile failure
+# for that function (falls back to AOT), never a fallback to dynamic.
+option(EJIT_FIXED_CODE_POOL_FOR_T1
+  "Pin the online-PGO Tier-1 (far) code pool to the back slice of the fixed .text.ejit region (requires EJIT_FIXED_CODE_POOL)" OFF)
+if(EJIT_FIXED_CODE_POOL_FOR_T1)
+  if(NOT EJIT_SRE_CODE_POOL OR NOT EJIT_FIXED_CODE_POOL)
+    message(FATAL_ERROR
+      "EJIT_FIXED_CODE_POOL_FOR_T1 requires EJIT_SRE_CODE_POOL=ON and EJIT_FIXED_CODE_POOL=ON")
+  endif()
+  message(STATUS "EmbeddedJIT: Tier-1 far code pool pinned to the .text.ejit back slice "
+                 "(default near/far half split, 2MiB granularity; optional __ejit_code_far_start boundary)")
+endif()
+
 #===-- EmbeddedJIT per-function inline cache (multi-version) -------------===#
 # EJIT_ICACHE_DIM_SIZE: the per-dimension bound D of the per-function
 # @__ejit_icache_fn_<name> [D]^numDims inline-cache array. MUST be a power of 2

@@ -229,6 +229,13 @@ if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL)
   target_compile_definitions(LLVMEJIT PRIVATE EJIT_FIXED_CODE_POOL)
 endif()
 
+# Tier-1 (far) pool fixed slice. Scoped PRIVATE: EJITRepresentativeRuntimeTests
+# compiles EJitSrePlatform.cpp without this macro (and without an enable_rw
+# host shim), so the definition must not leak past LLVMEJIT.
+if(EJIT_SRE_CODE_POOL AND EJIT_FIXED_CODE_POOL AND EJIT_FIXED_CODE_POOL_FOR_T1)
+  target_compile_definitions(LLVMEJIT PRIVATE EJIT_FIXED_CODE_POOL_FOR_T1)
+endif()
+
 # EJIT_ICACHE_DIM_SIZE: per-dim bound D of the multi-version inline cache.
 # Used by icacheFill/icacheTry linearization in EJitSharedTaskPool. Must match
 # the AOT -mllvm -print-ejit-icache-dim-size value (both from the top-level CMake
