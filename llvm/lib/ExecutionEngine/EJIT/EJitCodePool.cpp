@@ -59,24 +59,11 @@ bool rangeFitsPool(const CodePool &P, const void *Start, size_t Size) {
 
 EJitFixedRegionSplit llvm::ejit::splitEjitFixedRegion(uintptr_t Base,
                                                      uintptr_t End,
-                                                     uintptr_t FarBound,
                                                      size_t PoolSize,
                                                      size_t Align) {
   EJitFixedRegionSplit S;
   if (End <= Base || Align == 0 || !isPowerOf2_64(Align))
     return S;
-  if (FarBound != 0) {
-    if (FarBound > Base && FarBound < End && FarBound % Align == 0) {
-      S.Result = EJitFixedSplitResult::Engaged;
-      S.NearBase = Base;
-      S.NearSize = FarBound - Base;
-      S.FarBase = FarBound;
-      S.FarSize = End - FarBound;
-    } else {
-      S.Result = EJitFixedSplitResult::InvalidBound;
-    }
-    return S;
-  }
   size_t Usable = End - Base;
   if (PoolSize == 0 || PoolSize % Align != 0 || Usable / 2 < PoolSize)
     return S;
@@ -737,6 +724,7 @@ EJitCodePoolManager::Stats EJitCodePoolManager::getStats() const {
   S.splitInvocations = SplitInvocations_;
   S.rwEnableInvocations = RwEnableInvocations_;
   S.finalizedRangeCount = FinalizedRanges_.size();
+  S.usesFixedRegion = Opts_.fixedSize > 0 ? 1 : 0;
   for (auto &P : Pools_) {
     S.reservedBytes += P->size;
     S.usedBytes += P->used;

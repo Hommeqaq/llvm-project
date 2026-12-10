@@ -394,6 +394,8 @@ uint64_t sharedTraceClockThunk(void * /*ctx*/) {
     copyPoolCounters(*out, tiered.total);
     copyPoolCounters(out->near, tiered.near);
     copyPoolCounters(out->far, tiered.far);
+    out->near.usesFixedRegion = tiered.near.usesFixedRegion;
+    out->far.usesFixedRegion = tiered.far.usesFixedRegion;
     return true;
   }
   return false;

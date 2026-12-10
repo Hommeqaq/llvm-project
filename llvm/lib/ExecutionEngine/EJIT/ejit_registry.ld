@@ -123,19 +123,6 @@ SECTIONS
     __ejit_code_start = .;
     . = __ejit_code_start + 16M;
     __ejit_code_end = .;
-    /* Optional near/far boundary (enable: EJIT_FIXED_CODE_POOL_FOR_T1): the
-     * runtime splits the region into a near slice (Baseline/Tier-2) and a far
-     * slice (online-PGO Tier-1) at __ejit_code_far_start. Absent -> half/half
-     * split. The symbol must be strictly inside the region and 2MiB-aligned,
-     * otherwise it is rejected with a diagnostic and Tier-1 stays dynamic.
-     *
-     * __ejit_code_start = .;
-     * . = __ejit_code_start + 12M;
-     * . = ALIGN(2M);
-     * __ejit_code_far_start = .;
-     * . = __ejit_code_start + 16M;
-     * __ejit_code_end = .;
-     */
   } > CODE       /* code segment, near .text (±128MiB bl/adrp reach to AOT) */
 
   /* ... your existing .bss / etc. ... */
@@ -182,12 +169,6 @@ SECTIONS
  *       __ejit_code_end = .;
  *     }
  *   } INSERT AFTER .text;
- *
- * EJIT_FIXED_CODE_POOL_FOR_T1 optional near/far boundary (same contract as the
- * commented variant in (A) above): bump to the near size, 2MiB-align, define
- * the boundary, then bump to the full size, e.g. ". = __ejit_code_start + 12M;
- * . = ALIGN(2M); __ejit_code_far_start = .; . = __ejit_code_start + 16M;
- * __ejit_code_end = .;".
  *
  * Use (NOLOAD) only if the target loader is known to map/reserve the resulting
  * NOBITS range. Verify the final image with readelf -SW/-lW and confirm

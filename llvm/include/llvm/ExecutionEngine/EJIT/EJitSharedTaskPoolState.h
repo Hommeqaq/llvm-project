@@ -585,6 +585,9 @@ struct EJitSharedCodePoolStats {
     EJitAtomicU64 sealInvocations;
     EJitAtomicU64 splitInvocations;
     EJitAtomicU64 finalizedRangeCount;
+    // 1 = that placement's pools come from the fixed reserved region. Outside
+    // the nine-counter visitor: not part of the C API stats shape.
+    EJitAtomicU64 usesFixedRegion;
   } near, far;
 };
 
@@ -603,6 +606,8 @@ struct EJitCodePoolStatsOut {
     uint64_t sealInvocations = 0;
     uint64_t splitInvocations = 0;
     uint64_t finalizedRangeCount = 0;
+    // 1 = that placement's pools come from the fixed reserved region.
+    uint64_t usesFixedRegion = 0;
   };
   uint64_t poolCount = 0;
   uint64_t sealedCount = 0;

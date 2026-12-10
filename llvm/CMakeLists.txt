@@ -743,10 +743,11 @@ endif()
 # Pin the online-PGO Tier-1 (far) code pool to the back slice of the same fixed
 # .text.ejit region instead of dynamic SRE_MemDbgAlloc, removing the PGO
 # deployment's dependency on a dynamic debug partition. The region is split
-# half/half by default (2MiB granularity); an optional weak linker symbol
-# __ejit_code_far_start moves the boundary. Tier-1 semantics (immediate
-# seal/publish) are unchanged; far-slice exhaustion is a clean compile failure
-# for that function (falls back to AOT), never a fallback to dynamic.
+# half/half (2MiB granularity): near (Baseline/Tier-2) carves front-to-back,
+# far (Tier-1) carves back-to-front, so the two tiers never share a pool.
+# Tier-1 semantics (immediate seal/publish) are unchanged; far-slice
+# exhaustion is a clean compile failure for that function (falls back to
+# AOT), never a fallback to dynamic.
 option(EJIT_FIXED_CODE_POOL_FOR_T1
   "Pin the online-PGO Tier-1 (far) code pool to the back slice of the fixed .text.ejit region (requires EJIT_FIXED_CODE_POOL)" OFF)
 if(EJIT_FIXED_CODE_POOL_FOR_T1)
@@ -755,7 +756,7 @@ if(EJIT_FIXED_CODE_POOL_FOR_T1)
       "EJIT_FIXED_CODE_POOL_FOR_T1 requires EJIT_SRE_CODE_POOL=ON and EJIT_FIXED_CODE_POOL=ON")
   endif()
   message(STATUS "EmbeddedJIT: Tier-1 far code pool pinned to the .text.ejit back slice "
-                 "(default near/far half split, 2MiB granularity; optional __ejit_code_far_start boundary)")
+                 "(near/far half split, 2MiB granularity)")
 endif()
 
 #===-- EmbeddedJIT per-function inline cache (multi-version) -------------===#

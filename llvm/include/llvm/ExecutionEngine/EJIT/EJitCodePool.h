@@ -65,9 +65,6 @@ enum class EJitFixedSplitResult {
   NotEngaged,
   /// Near/Far hold two disjoint sub-slices of [Base, End).
   Engaged,
-  /// An explicit FarBound was rejected (not strictly inside a usable region,
-  /// or misaligned). A degenerate region itself yields NotEngaged instead.
-  InvalidBound,
 };
 
 struct EJitFixedRegionSplit {
@@ -78,14 +75,11 @@ struct EJitFixedRegionSplit {
   size_t FarSize = 0;
 };
 
-/// Split [Base, End) at FarBound (0 = half split, rounded down to Align; the
-/// default engages only when each side can hold at least one PoolSize, so it
-/// never starves a slice). An explicit FarBound must lie strictly inside the
-/// region and be Align-aligned (pool bases are Align-aligned, and the split
-/// primitive requires aligned bases); slice capacity is the caller's policy.
+/// Split [Base, End) half/half, rounding the cut down to Align. Engages only
+/// when each side can hold at least one PoolSize (and PoolSize is a multiple
+/// of Align), so the split never starves a slice.
 EJitFixedRegionSplit splitEjitFixedRegion(uintptr_t Base, uintptr_t End,
-                                          uintptr_t FarBound, size_t PoolSize,
-                                          size_t Align);
+                                          size_t PoolSize, size_t Align);
 
 /// Manages a set of 2MiB-aligned JIT code pools with bump allocation and
 /// page-granular RW->RX sealing. Not coupled to LLVM containers
@@ -180,6 +174,10 @@ public:
                                     ///< (per 4K page, code-segment mode only)
     size_t finalizedRangeCount = 0; ///< distinct executable ranges recorded
                                     ///< (duplicates are not double-counted)
+    size_t usesFixedRegion = 0;   ///< 1 = pools are carved from the fixed
+                                  ///< reserved region (not dynamically
+                                  ///< allocated); manager-only diagnostic,
+                                  ///< not part of the nine shared counters
   };
 
   EJitCodePoolManager(Options Opts, RawAllocFn Alloc, SealFn Seal,

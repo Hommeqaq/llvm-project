@@ -130,19 +130,6 @@ extern const unsigned char __ejit_code_end[];
 }
 #endif
 
-// Optional near/far boundary inside the fixed region
-// (EJIT_FIXED_CODE_POOL_FOR_T1): near (Baseline/Tier-2) takes the front
-// slice [aligned start, far_start), far (online-PGO Tier-1) takes the tail.
-// Weak everywhere, including freestanding — unlike the region bounds, the
-// bare-metal link does NOT require it: absent means a half/half split. A
-// value outside the region or not 2MiB-aligned is rejected with a diagnostic
-// (Tier-1 stays dynamic).
-#if defined(EJIT_FIXED_CODE_POOL) && defined(EJIT_FIXED_CODE_POOL_FOR_T1)
-extern "C" {
-extern const unsigned char __ejit_code_far_start[] __attribute__((weak));
-}
-#endif
-
 namespace {
 /// Make newly-written JIT code in [Va, Va + Size) observable to instruction
 /// fetch. On AArch64 the I-cache does not snoop D-cache writes, so code
@@ -236,49 +223,26 @@ llvm::ejit::makeSreCodePoolManager(EJitCodePoolPlacement Placement) {
   // near takes the front slice, far the back slice. Both managers derive the
   // same disjoint slices from the same symbols — no shared state.
   EJitFixedRegionSplit RegionSplit = splitEjitFixedRegion(
-      AlignedBase, FEnd,
-      __ejit_code_far_start
-          ? reinterpret_cast<uintptr_t>(__ejit_code_far_start)
-          : 0,
-      static_cast<size_t>(kSrePoolSize), k2MiB);
-  if (RegionSplit.Result == EJitFixedSplitResult::InvalidBound)
-    EJIT_DIAG(
-        "makeSreCodePoolManager: __ejit_code_far_start=0x%llx invalid (must "
-        "be strictly inside [0x%llx,0x%llx) and 2MiB-aligned); boundary "
-        "ignored, Tier-1 far pool stays SRE_MemDbgAlloc ptNo=%u",
-        static_cast<unsigned long long>(
-            reinterpret_cast<uintptr_t>(__ejit_code_far_start)),
-        static_cast<unsigned long long>(AlignedBase),
-        static_cast<unsigned long long>(FEnd), static_cast<unsigned>(kSrePtNo));
-  const bool FarHasFixedSlice = RegionSplit.Result == EJitFixedSplitResult::Engaged &&
-                                RegionSplit.FarSize >= kSrePoolSize;
+      AlignedBase, FEnd, static_cast<size_t>(kSrePoolSize), k2MiB);
+  const bool FarHasFixedSlice =
+      RegionSplit.Result == EJitFixedSplitResult::Engaged;
 #endif
   if (Placement == EJitCodePoolPlacement::NearFixed) {
 #ifdef EJIT_FIXED_CODE_POOL_FOR_T1
     if (FarHasFixedSlice) {
       // The tail is pinned to Tier-1: near must take only the front slice
-      // (the whole region would overlap far pools). A front slice smaller
-      // than one pool falls back to SRE_MemDbgAlloc.
-      if (RegionSplit.NearSize >= kSrePoolSize) {
-        Opts.fixedBase = RegionSplit.NearBase;
-        Opts.fixedSize = RegionSplit.NearSize;
-        EJIT_DIAG(
-            "makeSreCodePoolManager: FIXED near slice [0x%llx,0x%llx) "
-            "usable=%llu (~%llu pools of %lluB)",
-            static_cast<unsigned long long>(RegionSplit.NearBase),
-            static_cast<unsigned long long>(RegionSplit.NearBase + RegionSplit.NearSize),
-            static_cast<unsigned long long>(RegionSplit.NearSize),
-            static_cast<unsigned long long>(RegionSplit.NearSize / kSrePoolSize),
-            static_cast<unsigned long long>(kSrePoolSize));
-      } else {
-        EJIT_DIAG(
-            "makeSreCodePoolManager: fixed near slice %llu < poolSize=%llu "
-            "(tail pinned to Tier-1), near pool falls back to SRE_MemDbgAlloc "
-            "ptNo=%u",
-            static_cast<unsigned long long>(RegionSplit.NearSize),
-            static_cast<unsigned long long>(kSrePoolSize),
-            static_cast<unsigned>(kSrePtNo));
-      }
+      // (the whole region would overlap far pools).
+      Opts.fixedBase = RegionSplit.NearBase;
+      Opts.fixedSize = RegionSplit.NearSize;
+      EJIT_DIAG(
+          "makeSreCodePoolManager: FIXED near slice [0x%llx,0x%llx) "
+          "usable=%llu (~%llu pools of %lluB)",
+          static_cast<unsigned long long>(RegionSplit.NearBase),
+          static_cast<unsigned long long>(RegionSplit.NearBase +
+                                          RegionSplit.NearSize),
+          static_cast<unsigned long long>(RegionSplit.NearSize),
+          static_cast<unsigned long long>(RegionSplit.NearSize / kSrePoolSize),
+          static_cast<unsigned long long>(kSrePoolSize));
     } else
 #endif
     if (FEnd > AlignedBase && (FEnd - AlignedBase) >= kSrePoolSize) {

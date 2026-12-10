@@ -4388,6 +4388,8 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   forEachPoolCounter(Clear, st->codePoolStats);
   forEachPoolCounter(Clear, st->codePoolStats.near);
   forEachPoolCounter(Clear, st->codePoolStats.far);
+  st->codePoolStats.near.usesFixedRegion.storeRelaxed(0);
+  st->codePoolStats.far.usesFixedRegion.storeRelaxed(0);
   // Per-core, per-pool 4K split readiness (ABI v5). MUST be cleared on every
   // (re)initialization: a stale splitDone bit from an earlier generation would
   // otherwise make a peer skip split_2m_to_4k for a pool the new generation
@@ -5680,6 +5682,11 @@ void EJitSharedTaskPool::publishCodePoolStats() {
   forEachPoolCounter(Store, state_->codePoolStats, s);
   forEachPoolCounter(Store, state_->codePoolStats.near, s.near);
   forEachPoolCounter(Store, state_->codePoolStats.far, s.far);
+  // Placement mode bits (outside the nine-counter visitor).
+  state_->codePoolStats.near.usesFixedRegion.storeRelaxed(
+      s.near.usesFixedRegion);
+  state_->codePoolStats.far.usesFixedRegion.storeRelaxed(
+      s.far.usesFixedRegion);
 }
 
 void EJitSharedTaskPool::compilePendingBatchRequests() {
@@ -5978,6 +5985,10 @@ bool EJitSharedTaskPool::readCodePoolStats(EJitCodePoolStatsOut *out) const {
   auto Read = [](uint64_t &Dst, const auto &Src) { Dst = Src.loadRelaxed(); };
   forEachPoolCounter(Read, out->near, state_->codePoolStats.near);
   forEachPoolCounter(Read, out->far, state_->codePoolStats.far);
+  out->near.usesFixedRegion =
+      state_->codePoolStats.near.usesFixedRegion.loadRelaxed();
+  out->far.usesFixedRegion =
+      state_->codePoolStats.far.usesFixedRegion.loadRelaxed();
   sumPoolCounters(*out, out->near, out->far);
   return true;
 }

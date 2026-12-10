@@ -845,7 +845,7 @@ TEST(EJitCodePoolFixed, PermissionRangeCannotCrossPoolBoundary) {
 // math; small geometry (Align=256), scale-invariant.
 
 TEST(EJitCodePoolFixedSplit, DefaultHalfSplitsEvenRegion) {
-  auto S = splitEjitFixedRegion(1024, 2048, 0, 256, 256);
+  auto S = splitEjitFixedRegion(1024, 2048, 256, 256);
   EXPECT_EQ(S.Result, EJitFixedSplitResult::Engaged);
   EXPECT_EQ(S.NearBase, 1024u);
   EXPECT_EQ(S.NearSize, 512u);
@@ -855,7 +855,7 @@ TEST(EJitCodePoolFixedSplit, DefaultHalfSplitsEvenRegion) {
 
 TEST(EJitCodePoolFixedSplit, DefaultHalfRoundsDownToGranularity) {
   // usable=1280: half=640 rounds down to 512; far takes the remainder.
-  auto S = splitEjitFixedRegion(0, 1280, 0, 256, 256);
+  auto S = splitEjitFixedRegion(0, 1280, 256, 256);
   EXPECT_EQ(S.Result, EJitFixedSplitResult::Engaged);
   EXPECT_EQ(S.NearSize, 512u);
   EXPECT_EQ(S.FarBase, 512u);
@@ -864,20 +864,20 @@ TEST(EJitCodePoolFixedSplit, DefaultHalfRoundsDownToGranularity) {
 }
 
 TEST(EJitCodePoolFixedSplit, DefaultNotEngagedBelowTwoPools) {
-  // usable=511: 511/2 < 256 -> the default refuses to starve either slice.
-  EXPECT_EQ(splitEjitFixedRegion(0, 511, 0, 256, 256).Result,
+  // usable=511: 511/2 < 256 -> the split refuses to starve either slice.
+  EXPECT_EQ(splitEjitFixedRegion(0, 511, 256, 256).Result,
             EJitFixedSplitResult::NotEngaged);
   // Exactly one pool: 256/2 < 256.
-  EXPECT_EQ(splitEjitFixedRegion(0, 256, 0, 256, 256).Result,
+  EXPECT_EQ(splitEjitFixedRegion(0, 256, 256, 256).Result,
             EJitFixedSplitResult::NotEngaged);
   // PoolSize not a multiple of Align: the never-starve guarantee needs this.
-  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 0, 300, 256).Result,
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 300, 256).Result,
             EJitFixedSplitResult::NotEngaged);
 }
 
 TEST(EJitCodePoolFixedSplit, DefaultNeverStarvesASlice) {
   for (uintptr_t Usable : {1024, 1279, 1536, 2048}) {
-    auto S = splitEjitFixedRegion(4096, 4096 + Usable, 0, 512, 256);
+    auto S = splitEjitFixedRegion(4096, 4096 + Usable, 512, 256);
     ASSERT_EQ(S.Result, EJitFixedSplitResult::Engaged);
     EXPECT_GE(S.NearSize, 512u);
     EXPECT_GE(S.FarSize, 512u);
@@ -886,44 +886,46 @@ TEST(EJitCodePoolFixedSplit, DefaultNeverStarvesASlice) {
   }
 }
 
-TEST(EJitCodePoolFixedSplit, ExplicitBoundSplitsAtSymbol) {
-  // Capacity policy is the caller's: an explicit bound is accepted even when
-  // one side ends up smaller than a pool.
-  auto S = splitEjitFixedRegion(1024, 4096, 2048, 256, 256);
-  EXPECT_EQ(S.Result, EJitFixedSplitResult::Engaged);
-  EXPECT_EQ(S.NearBase, 1024u);
-  EXPECT_EQ(S.NearSize, 1024u);
-  EXPECT_EQ(S.FarBase, 2048u);
-  EXPECT_EQ(S.FarSize, 2048u);
-}
-
-TEST(EJitCodePoolFixedSplit, ExplicitBoundOutsideRegionIsInvalid) {
-  for (uintptr_t Bad : {1024u, 4096u, 5000u, 256u}) {
-    EXPECT_EQ(splitEjitFixedRegion(1024, 4096, Bad, 256, 256).Result,
-              EJitFixedSplitResult::InvalidBound)
-        << "bound " << Bad;
-  }
-}
-
-TEST(EJitCodePoolFixedSplit, ExplicitBoundMisalignedIsInvalid) {
-  EXPECT_EQ(splitEjitFixedRegion(1024, 4096, 1024 + 100, 256, 256).Result,
-            EJitFixedSplitResult::InvalidBound);
-}
-
 TEST(EJitCodePoolFixedSplit, DegenerateInputsAreNotEngaged) {
-  EXPECT_EQ(splitEjitFixedRegion(0, 0, 0, 256, 256).Result,
+  EXPECT_EQ(splitEjitFixedRegion(0, 0, 256, 256).Result,
             EJitFixedSplitResult::NotEngaged);
-  EXPECT_EQ(splitEjitFixedRegion(2048, 1024, 0, 256, 256).Result,
+  EXPECT_EQ(splitEjitFixedRegion(2048, 1024, 256, 256).Result,
             EJitFixedSplitResult::NotEngaged);
-  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 0, 256, 0).Result,
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 256, 0).Result,
             EJitFixedSplitResult::NotEngaged);
-  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 0, 256, 3).Result,
+  EXPECT_EQ(splitEjitFixedRegion(0, 1024, 256, 3).Result,
             EJitFixedSplitResult::NotEngaged);
 }
 
 // The fixed-region carve is placement-agnostic: a kind=Far manager (the Tier-1
 // slice) carves pools from its fixed region without ever consulting the raw
 // allocator, exactly like the near manager.
+// getStats().usesFixedRegion reflects the memory source: 1 for a fixed-region
+// manager (far kind included), 0 for a dynamically allocated one.
+TEST(EJitCodePoolFixed, StatsReportFixedRegionMode) {
+  constexpr size_t kAlign = 256;
+  constexpr size_t kPool = 256;
+  constexpr size_t kRegion = 512;
+  void *Region = testAlignedAlloc(kAlign, kRegion);
+  ASSERT_NE(Region, nullptr);
+  std::unique_ptr<void, void (*)(void *)> Guard(Region, testAlignedFree);
+
+  EJitCodePoolManager::Options FixedO;
+  FixedO.kind = EJitCodePoolKind::Far;
+  FixedO.poolSize = kPool;
+  FixedO.poolAlign = kAlign;
+  FixedO.minCodeAlign = 64;
+  FixedO.sealPageSize = kAlign;
+  FixedO.fixedBase = reinterpret_cast<uintptr_t>(Region);
+  FixedO.fixedSize = kRegion;
+  MockSre M;
+  auto FixedMgr = makeManager(M, FixedO);
+  EXPECT_EQ(FixedMgr.getStats().usesFixedRegion, 1u);
+
+  auto DynamicMgr = makeManager(M, smallOpts());
+  EXPECT_EQ(DynamicMgr.getStats().usesFixedRegion, 0u);
+}
+
 TEST(EJitCodePoolFixed, FarKindCarvesFixedPoolsWithoutAlloc) {
   constexpr size_t kAlign = 256;
   constexpr size_t kPool = 256;

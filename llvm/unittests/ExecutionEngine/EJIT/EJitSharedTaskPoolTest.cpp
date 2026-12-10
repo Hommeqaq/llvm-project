@@ -2201,8 +2201,9 @@ TEST_F(SharedTaskPoolTest, PeerReadsNearFarCountersAndLegacyTotals) {
   bringUpOwner(owner);
   owner.setCodePoolStatsProvider(
       [](void *, EJitCodePoolStatsOut *s) {
-        s->near = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-        s->far = {10, 20, 30, 40, UINT64_C(1) << 33, 60, 70, 80, 90};
+        // usesFixedRegion (10th field): near fixed, far dynamic.
+        s->near = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+        s->far = {10, 20, 30, 40, UINT64_C(1) << 33, 60, 70, 80, 90, 0};
         s->poolCount = 11;
         s->sealedCount = 22;
         s->activeCount = 33;
@@ -2236,6 +2237,11 @@ TEST_F(SharedTaskPoolTest, PeerReadsNearFarCountersAndLegacyTotals) {
   EXPECT_EQ(s.finalizedRangeCount, 99u);
   EXPECT_EQ(state_->codePoolStats.reservedBytes.loadRelaxed(), s.reservedBytes);
   EXPECT_EQ(state_->codePoolStats.finalizedRangeCount.loadRelaxed(), 99u);
+  EXPECT_EQ(s.near.usesFixedRegion, 1u);
+  EXPECT_EQ(s.far.usesFixedRegion, 0u);
+  EXPECT_EQ(
+      state_->codePoolStats.near.usesFixedRegion.loadRelaxed(), 1u);
+  EXPECT_EQ(state_->codePoolStats.far.usesFixedRegion.loadRelaxed(), 0u);
 }
 
 TEST_F(SharedTaskPoolTest, PublishCallbackRunsAfterCommit) {

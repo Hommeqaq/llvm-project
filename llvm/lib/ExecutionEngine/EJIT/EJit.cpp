@@ -703,30 +703,38 @@ bool EJit::getCodePoolStats(ejit_code_pool_stats_t *out) const {
   return true;
 }
 
-bool EJit::getCodePoolStatsV2(ejit_code_pool_stats_v2_t *out) const {
-  if (!out)
-    return false;
 #ifdef EJIT_SRE_CODE_POOL
+bool EJit::readTieredPoolStats(EJitCodePoolStatsOut &out) const {
   // Shared build: read the owner-published mirror so every core (owner and
   // non-owner) sees the SAME code-pool stats. The real pools are owner-private,
   // so a non-owner's per-core manager is empty (pools=0) — the mirror is the
   // only cross-core-consistent source.
-  if (const EJitSharedTaskPool *sp = sharedTaskPool()) {
-    EJitCodePoolStatsOut s{};
-    if (sp->readCodePoolStats(&s)) {
-      copyPoolCounters(out->total, s);
-      copyPoolCounters(out->near, s.near);
-      copyPoolCounters(out->far, s.far);
+  if (const EJitSharedTaskPool *sp = sharedTaskPool())
+    if (sp->readCodePoolStats(&out))
       return true;
-    }
-  }
   if (!compileDriver_)
     return false;
   EJitOrcEngine *engine = compileDriver_->getJitEngine();
   if (!engine)
     return false;
-  EJitTieredCodePoolStats s = engine->getTieredCodePoolStats();
-  copyPoolCounters(out->total, s.total);
+  EJitTieredCodePoolStats t = engine->getTieredCodePoolStats();
+  copyPoolCounters(out, t.total);
+  copyPoolCounters(out.near, t.near);
+  copyPoolCounters(out.far, t.far);
+  out.near.usesFixedRegion = t.near.usesFixedRegion;
+  out.far.usesFixedRegion = t.far.usesFixedRegion;
+  return true;
+}
+#endif
+
+bool EJit::getCodePoolStatsV2(ejit_code_pool_stats_v2_t *out) const {
+  if (!out)
+    return false;
+#ifdef EJIT_SRE_CODE_POOL
+  EJitCodePoolStatsOut s{};
+  if (!readTieredPoolStats(s))
+    return false;
+  copyPoolCounters(out->total, s);
   copyPoolCounters(out->near, s.near);
   copyPoolCounters(out->far, s.far);
   return true;
@@ -737,16 +745,19 @@ bool EJit::getCodePoolStatsV2(ejit_code_pool_stats_v2_t *out) const {
 
 void EJit::printCodePoolStats() const {
 #ifdef EJIT_SRE_CODE_POOL
-  ejit_code_pool_stats_v2_t s{};
-  if (!getCodePoolStatsV2(&s)) {
+  EJitCodePoolStatsOut s{};
+  if (!readTieredPoolStats(s)) {
     EJIT_DIAG_RAW("code pool: not available (no engine)");
     return;
   }
-  auto PrintOne = [](const char *Kind, const ejit_code_pool_stats_t &S) {
+  // Placement suffix on the near/far lines: ",fixed" when that pool carves
+  // from the reserved region, ",dynamic" when it allocates. Distinguishes
+  // the Tier-1 far pool's memory source (EJIT_FIXED_CODE_POOL_FOR_T1).
+  auto PrintOne = [](const char *Kind, const char *Mode, const auto &S) {
     const uint64_t Permille = ejitDiagPermille(S.usedBytes, S.reservedBytes);
-    EJIT_DIAG_RAW("code pool %s: pools=%llu sealed=%llu active=%llu "
+    EJIT_DIAG_RAW("code pool %s%s: pools=%llu sealed=%llu active=%llu "
                   "used=%llu reserved=%llu wasted=%llu usage=%llu.%u%%",
-                  Kind, (unsigned long long)S.poolCount,
+                  Kind, Mode, (unsigned long long)S.poolCount,
                   (unsigned long long)S.sealedCount,
                   (unsigned long long)S.activeCount,
                   (unsigned long long)S.usedBytes,
@@ -761,9 +772,11 @@ void EJit::printCodePoolStats() const {
                   (unsigned long long)S.finalizedRangeCount);
     (void)Permille;
   };
-  PrintOne("total", s.total);
-  PrintOne("near(final)", s.near);
-  PrintOne("far(tier1)", s.far);
+  PrintOne("total", "", s);
+  PrintOne("near(final)",
+           s.near.usesFixedRegion ? ",fixed" : ",dynamic", s.near);
+  PrintOne("far(tier1)", s.far.usesFixedRegion ? ",fixed" : ",dynamic",
+           s.far);
 #else
   EJIT_DIAG_RAW("code pool: EJIT_SRE_CODE_POOL not enabled");
 #endif

@@ -29,6 +29,7 @@ namespace ejit {
 
 class EJitCompileDriver;
 class EJitSharedTaskPool;
+struct EJitCodePoolStatsOut;
 
 /// Main user-facing class for EmbeddedJIT. Owns all runtime components.
 class EJit {
@@ -158,6 +159,11 @@ public:
   bool printPeriodConstRanking();
 
 private:
+  /// Shared-build stats source used by both the v2 getter and the printer:
+  /// the owner-published mirror first, the owner engine second. Carries the
+  /// near/far fixed-region mode bits (not part of the C API counters).
+  bool readTieredPoolStats(EJitCodePoolStatsOut &out) const;
+
   Config config_;
   std::unique_ptr<EJitRuntimeState> runtimeState_;
   std::unique_ptr<EJitModuleLoader> moduleLoader_;
