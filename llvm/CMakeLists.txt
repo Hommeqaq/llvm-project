@@ -981,11 +981,11 @@ set(EJIT_ASAN_SCANS_PER_FUNCTION "128" CACHE STRING
   "ASAN entry scan: scans a core serves a function before moving to the next (>= 1, <= 65535)")
 set(EJIT_ASAN_WATCHDOG_CALLS "100000" CACHE STRING
   "ASAN entry scan: bounced calls without a scan before a forced rotation (>= 0; 0 = off)")
-set(EJIT_ASAN_MAX_SLOTS "64" CACHE STRING
+set(EJIT_ASAN_MAX_SLOTS "192" CACHE STRING
   "ASAN entry check: rotation function-slot table capacity (>= 1)")
 set(EJIT_ASAN_MAX_CORES "64" CACHE STRING
   "ASAN entry check: per-core rotation cell capacity (>= 1, <= 256)")
-set(EJIT_ASAN_MAX_SITES "512" CACHE STRING
+set(EJIT_ASAN_MAX_SITES "20000" CACHE STRING
   "ASAN entry check: emitted-site budget, monotonic per boot (>= 1)")
 set(EJIT_ASAN_MAX_FULLSITES "4096" CACHE STRING
   "ASAN full-scope drift watch: registered field-instance budget, merged per boot, dedup by address (>= 1)")

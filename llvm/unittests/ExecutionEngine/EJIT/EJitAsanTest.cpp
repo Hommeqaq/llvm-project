@@ -723,8 +723,10 @@ TEST(EJitAsan, EmitsDriftObservationStubForBoundField) {
     ASSERT_LT(EF.siteId, EJIT_ASAN_MAX_SITES);
     const EJitAsanSite &S = gEJitAsanState.sites[EF.siteId];
     EXPECT_EQ(S.published.loadRelaxed(), 1u);
-    EXPECT_STREQ(S.function, "probe");
-    EXPECT_STREQ(S.period, "cell");
+    // Slim sites join through the slot table.
+    ASSERT_LT(S.slot, EJIT_ASAN_MAX_SLOTS);
+    EXPECT_STREQ(gEJitAsanState.slots[S.slot].name, "probe");
+    EXPECT_STREQ(gEJitAsanState.slots[S.slot].periods[S.periodId], "cell");
     EXPECT_EQ(S.kind, kEJitAsanKindDrift);
     EXPECT_EQ(S.argNo, 1u);
     EXPECT_EQ(S.byteOffset, kBoundFieldOffset);

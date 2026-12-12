@@ -47,9 +47,9 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_SCAN_INTERVAL` | 6400 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
 | `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
 | `EJIT_ASAN_WATCHDOG_CALLS` | 100000 | entry scan: bounced calls (calls of non-served functions) a core tolerates without a scan before the gate force-rotates to the next live function; resets on every scan, 0 = off |
-| `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
+| `EJIT_ASAN_MAX_SLOTS` | 192 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
-| `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log |
+| `EJIT_ASAN_MAX_SITES` | 20000 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log. Sites are slim (35B: the slot table holds the names) — the blob is ~1.45MB at the defaults |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
 
 The aarch64_be preset pins all of the above. The build knob compiles the
@@ -294,6 +294,9 @@ frontend excludes (volatile, union, bitfield).
 
 Stats lines: the `drift:` line carries the live evidence:
 `entry_checks` (scans served, aggregated through the display mirror),
+`entry_sites=<used>/<cap>` (the site-budget watermark; a ` FULL` marker
+and `entry_sites_dropped=` answer "was the budget enough" — sizing
+sufficient means no FULL and a watermark well under the cap),
 `entry_folded_sites`,
 `entry_drift_sites` (every published drift site), `entry_drift_changed`
 (sites with a frozen record), `entry_drift_checks` (drift observations),

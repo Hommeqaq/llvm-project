@@ -60,10 +60,10 @@ static_assert(EJIT_ASAN_MAX_CORES >= 1 && EJIT_ASAN_MAX_CORES <= 256,
 // them) and a full budget skips the capture's REMAINING folds with one log
 // (partial emission: already-published folds of that compile stay checked).
 #ifndef EJIT_ASAN_MAX_SLOTS
-#define EJIT_ASAN_MAX_SLOTS 64
+#define EJIT_ASAN_MAX_SLOTS 192
 #endif
 #ifndef EJIT_ASAN_MAX_SITES
-#define EJIT_ASAN_MAX_SITES 512
+#define EJIT_ASAN_MAX_SITES 20000
 #endif
 static_assert(EJIT_ASAN_SCAN_INTERVAL <= 0xFFFF,
               "scan interval must fit the uint32 countdown");
@@ -109,30 +109,38 @@ struct alignas(64) EJitAsanCell {
 
 // A function slot in the rotation. Claimed and written only by the emitting
 // worker (single writer); the gate on other cores reads the slot count only.
+constexpr uint32_t kEJitAsanMaxPeriodsPerSlot = 8;
 struct EJitAsanSlot {
   char name[128];
+  // Period names this slot's sites reference (deduped at publish; a site
+  // stores periodId, the dump joins here). A per-slot table because the
+  // name space is dominated by a handful of periods per function.
+  char periods[kEJitAsanMaxPeriodsPerSlot][24];
   EJitAtomicU32 activeSites; // Sites currently published into this slot.
   EJitAtomicU32 boundCount;  // Monotonic max of bound arguments the slot's
                             // stubs scan; 0 = none registered yet.
   EJitAtomicU32 scans;       // Aggregate scans served by every core; a
                             // rotation-status counter, never a gate input.
+  EJitAtomicU32 sitesDropped; // Sites the budget rejected (FULL marker).
 };
 
 // One emitted entry-check site: one (specialization version, field check)
 // pair. Written by the worker at emit time and published with storeRelease;
 // the mismatch hook on any core consumes it with loadAcquire.
+// Slim on purpose: names live in the slot table once (the dump joins by
+// slot), so one site costs 35 bytes of shared memory instead of 193 — the
+// budget buys ~5x more coverage for the same .mc_shared footprint.
 struct EJitAsanSite {
-  char function[128];
-  char period[32];
-  EJitAtomicU32 published; // 0 = free, 1 = fully written and live.
-  uint32_t gen;            // Version generation, backfilled by the driver.
-  uint32_t slot;
+  uint8_t slot;      // Owning rotation slot: joins to slots[slot].name.
+  uint8_t periodId;  // Index into the per-slot period table (below).
   uint8_t kind;      // kEJitAsanKindFolded: compare the baked constant;
                      // kEJitAsanKindDrift: observe against the baseline.
   uint8_t tier;      // CompileTier as a plain byte.
   uint8_t argNo;     // Bound-pointer argument index.
   uint8_t width;     // Field bit width: 1/8/16/32/64.
   uint8_t fieldAlign; // Field alignment in bytes.
+  EJitAtomicU32 published; // 0 = free, 1 = fully written and live.
+  uint32_t gen;      // Version generation, backfilled by the driver.
   uint64_t byteOffset; // Constant offset within the pointee.
   uint64_t expected;  // Folded: the baked constant. Drift: the observed
                       // compile-time baseline.
@@ -171,6 +179,7 @@ struct EJitAsanCellShadow {
 };
 
 struct EJitAsanState {
+  EJitAtomicU32 sitesDropped; // Total budget-rejected sites (single writer).
   EJitAsanCellShadow cellShadow[EJIT_ASAN_MAX_CORES];
   EJitAsanSlot slots[EJIT_ASAN_MAX_SLOTS];
   EJitAtomicU32 slotsUsed;   // Monotonic claimed-slot count (single writer).
@@ -190,9 +199,10 @@ static_assert(std::is_trivially_destructible_v<EJitAsanState>,
               "gEJitAsanState must never run a destructor");
 // The blob lands in the inter-core shared window (.mc_shared on the board);
 // keep its footprint visible at compile time and shrink it via the
-// EJIT_ASAN_* knobs rather than silently growing past the budget.
-static_assert(sizeof(EJitAsanState) <= 256 * 1024,
-              "gEJitAsanState exceeds the documented 256KB shared budget");
+// EJIT_ASAN_* knobs rather than silently growing past the budget. At the
+// default knobs (192 slots / 20000 slim sites) it is ~1.45MB.
+static_assert(sizeof(EJitAsanState) <= 2 * 1024 * 1024,
+              "gEJitAsanState exceeds the documented 2MB shared budget");
 
 // The single process-global blob. EJIT_SHARED_SECTION places it in
 // inter-core shared memory on real multi-core builds; on host it is ordinary

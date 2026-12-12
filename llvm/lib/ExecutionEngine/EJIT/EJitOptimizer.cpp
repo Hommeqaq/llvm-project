@@ -210,6 +210,16 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry stub skipped %u fold(s) owned by "
                       "other module functions fn=%s",
                       Foreign, Ctx.fnName.c_str());
+  // Claim the slot only when at least one site can still publish: a
+  // budget-exhausted compile claiming a slot would park a bound=0 dead slot
+  // (or worse, rename a dead slot and bury the previous claimant's trace).
+  const uint32_t SiteWatermark = gEJitAsanState.siteCounter.loadRelaxed();
+  if (SiteWatermark >= EJIT_ASAN_MAX_SITES) {
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: site budget full (cap=%d) "
+              "fn=%s folds=%zu",
+              EJIT_ASAN_MAX_SITES, Ctx.fnName.c_str(), Cap->entryFolds.size());
+    return;
+  }
   const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
   if (Slot == kEJitAsanNoSlot) {
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
