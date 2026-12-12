@@ -1262,10 +1262,10 @@ ejit_status_t ejit_asan_rotation_status(void) {
         Slot < UsedSlots ? gEJitAsanState.slots[Slot].name : "";
     EJIT_DIAG_RAW(
         "[EJIT-ASAN] rotation core=%u slot=%u(%s) bound=%u rank_next=%u "
-        "skip=%u/%u scans=%u/%u sweeps=%u checks=%u",
+        "skip=%u/%u scans=%u/%u sweeps=%u checks=%u wd=%u",
         D.core, Slot, Name, D.bound, D.nextRank, D.countdown,
         EJIT_ASAN_SCAN_INTERVAL, D.scans, EJIT_ASAN_SCANS_PER_FUNCTION,
-        D.sweeps, D.checks);
+        D.sweeps, D.checks, D.watchdog);
     ejitDiagPrintThrottle();
   }
   return EJIT_OK;

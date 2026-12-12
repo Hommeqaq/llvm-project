@@ -40,6 +40,13 @@
 #ifndef EJIT_ASAN_SCANS_PER_FUNCTION
 #define EJIT_ASAN_SCANS_PER_FUNCTION 128
 #endif
+// Stall watchdog: bounced calls (calls of functions this core is NOT
+// serving) tolerated without a single scan before the gate force-rotates
+// to the next live function. Resets on every scan, so a progressing
+// schedule never trips it; 0 disables the watchdog entirely.
+#ifndef EJIT_ASAN_WATCHDOG_CALLS
+#define EJIT_ASAN_WATCHDOG_CALLS 100000
+#endif
 // Per-core rotation cell capacity. Cores with an id at or above this bound
 // are safely degraded: their gates always report "not active".
 #ifndef EJIT_ASAN_MAX_CORES
@@ -64,6 +71,8 @@ static_assert(EJIT_ASAN_SCANS_PER_FUNCTION >= 1,
               "scans per function must be >= 1");
 static_assert(EJIT_ASAN_SCANS_PER_FUNCTION <= 0xFFFF,
               "scans per function must fit the uint32 tally");
+static_assert(EJIT_ASAN_WATCHDOG_CALLS >= 0,
+              "watchdog calls must be non-negative");
 static_assert(EJIT_ASAN_MAX_SLOTS >= 1, "slot capacity must be >= 1");
 static_assert(EJIT_ASAN_MAX_SITES >= 1, "site budget must be >= 1");
 
@@ -95,6 +104,7 @@ struct alignas(64) EJitAsanCell {
   uint32_t nextRank;  // Argument rank the next scan serves.
   uint32_t sweeps;    // Completed full sweeps of the slot table.
   uint32_t checks;    // Scans served by this core; saturates ~4G.
+  uint32_t watchdog;  // Bounced calls since the last scan (stall watchdog).
 };
 
 // A function slot in the rotation. Claimed and written only by the emitting
@@ -157,6 +167,7 @@ struct EJitAsanCellShadow {
   uint32_t nextRank;
   uint32_t sweeps;
   uint32_t checks;
+  uint32_t watchdog;
 };
 
 struct EJitAsanState {

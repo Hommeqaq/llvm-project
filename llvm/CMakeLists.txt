@@ -979,6 +979,8 @@ set(EJIT_ASAN_SCAN_INTERVAL "6400" CACHE STRING
   "ASAN entry scan: calls a core skips between two scans (>= 0, <= 65535; 0 = scan every call)")
 set(EJIT_ASAN_SCANS_PER_FUNCTION "128" CACHE STRING
   "ASAN entry scan: scans a core serves a function before moving to the next (>= 1, <= 65535)")
+set(EJIT_ASAN_WATCHDOG_CALLS "100000" CACHE STRING
+  "ASAN entry scan: bounced calls without a scan before a forced rotation (>= 0; 0 = off)")
 set(EJIT_ASAN_MAX_SLOTS "64" CACHE STRING
   "ASAN entry check: rotation function-slot table capacity (>= 1)")
 set(EJIT_ASAN_MAX_CORES "64" CACHE STRING
@@ -999,6 +1001,7 @@ if(EJIT_ASAN)
   ejit_require_numeric(EJIT_ASAN_MAX_VERSIONS)
   ejit_require_numeric(EJIT_ASAN_SCAN_INTERVAL)
   ejit_require_numeric(EJIT_ASAN_SCANS_PER_FUNCTION)
+  ejit_require_numeric(EJIT_ASAN_WATCHDOG_CALLS)
   ejit_require_numeric(EJIT_ASAN_MAX_SLOTS)
   ejit_require_numeric(EJIT_ASAN_MAX_CORES)
   ejit_require_numeric(EJIT_ASAN_MAX_SITES)
@@ -1012,6 +1015,8 @@ if(EJIT_ASAN)
      EJIT_ASAN_SCAN_INTERVAL GREATER 65535 OR
      EJIT_ASAN_SCANS_PER_FUNCTION LESS 1 OR
      EJIT_ASAN_SCANS_PER_FUNCTION GREATER 65535 OR
+     EJIT_ASAN_WATCHDOG_CALLS LESS 0 OR
+     EJIT_ASAN_WATCHDOG_CALLS GREATER 4294967295 OR
      EJIT_ASAN_MAX_SLOTS LESS 1 OR
      EJIT_ASAN_MAX_CORES LESS 1 OR
      EJIT_ASAN_MAX_CORES GREATER 256 OR
@@ -1021,6 +1026,7 @@ if(EJIT_ASAN)
       "EJIT_ASAN_IDLE_TICKS/STEP_BUDGET/MAX_WATCHES/MAX_VERSIONS/"
       "SCANS_PER_FUNCTION/MAX_SLOTS/MAX_SITES/MAX_FULLSITES must be >= 1, "
       "EJIT_ASAN_YIELD_EVERY >= 0, EJIT_ASAN_SCAN_INTERVAL in [0, 65535], "
+      "EJIT_ASAN_WATCHDOG_CALLS in [0, 4294967295], "
       "and EJIT_ASAN_MAX_CORES in [1, 256]")
   endif()
   add_definitions(-DEJIT_ASAN)

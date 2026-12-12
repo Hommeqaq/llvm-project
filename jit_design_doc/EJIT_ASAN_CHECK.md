@@ -46,6 +46,7 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_MAX_VERSIONS` | 1024 | worker-probe: simultaneous tracked-version budget |
 | `EJIT_ASAN_SCAN_INTERVAL` | 6400 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
 | `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
+| `EJIT_ASAN_WATCHDOG_CALLS` | 100000 | entry scan: bounced calls (calls of non-served functions) a core tolerates without a scan before the gate force-rotates to the next live function; resets on every scan, 0 = off |
 | `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
 | `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log |
@@ -79,7 +80,7 @@ Per instrumented call, the stub costs:
 
 | caller | cost |
 |---|---|
-| a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch — no call, no write, no shared traffic |
+| a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch, plus one private load/store counting the stall watchdog — no call, no shared traffic |
 | the served function, between scans | one more private load and store (the skip countdown) |
 | the served function, on a scan (every 6401st call at the default interval) | the gate call plus the field loads and hook calls |
 
@@ -129,7 +130,8 @@ emitter splits the function's entry block and emits one merged stub:
 ```text
 head:   %act = load @__ejit_asan_cell.active   ; private, one constant load
         %act == 0 or == this stub's slot+1?
-        no  -> cont                            ; a non-served call is done
+        no  -> count the bounced call; at the watchdog threshold,
+               call the gate (forced rotation)  ; else straight to cont
 served: %cd = load @__ejit_asan_cell.countdown ; private, plain access
         %cd != 0 -> store (%cd-1) -> cont      ; interval skip, no call
 gate:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
@@ -163,10 +165,15 @@ slots (claimed but never registered) are never armed and are skipped at
 handoff — a deliberate deviation from v1's "no dead-slot skip": a
 completion-driven handoff that lands on a dead slot would wait forever
 for scans that can never happen. Cores beyond `EJIT_ASAN_MAX_CORES`
-keep scanning without a rotation-status line. One wedge remains by
-design: a core whose armed function stops being called never hands off
-(no timeout) — a stuck `rotation core=N` line is a scheduling
-observation, not a gate bug. The per-core display reads a scan-time
+keep scanning without a rotation-status line. The stall watchdog bounds
+the cold-function wedge: `EJIT_ASAN_WATCHDOG_CALLS` bounced calls (calls
+of functions the core is not serving — exactly what keeps arriving when
+the served function goes cold) without a single scan force the same
+rotation the scan budget performs, so a cold armed function holds the
+core for at most that many calls. A progressing schedule resets the
+counter on every scan and never trips it; a stuck `rotation core=N`
+line is a scheduling observation only while no calls arrive at all. The
+per-core display reads a scan-time
 mirror (the cells themselves are per-core private); a line is current
 as of that core's last scan.
 
@@ -307,7 +314,7 @@ header, the per-slot lines, and the per-core lines all print at INFO
 [EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5
 [EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
 [EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
-  skip=6400/6400 scans=128/128 sweeps=1 checks=1543
+  skip=6400/6400 scans=128/128 sweeps=1 checks=1543 wd=0
 ```
 
 The per-slot line carries the per-function scan status (the aggregate

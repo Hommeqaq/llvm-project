@@ -150,6 +150,33 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 // hooks); report-only — a mismatch is recorded, the call always continues.
 //===----------------------------------------------------------------------===//
 
+namespace {
+// Rotate the core's schedule to the next live slot: the completion path of
+// the scan budget and the stall watchdog share this step.
+void ejitAsanHandoff(EJitAsanCell &C) {
+  const uint32_t ServedSlot = C.active - 1;
+  uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
+  if (Used <= ServedSlot)
+    Used = ServedSlot + 1; // A stale slotsUsed read must not clip the search.
+  uint32_t Next = ServedSlot;
+  for (uint32_t Off = 1; Off <= Used; ++Off) {
+    const uint32_t Cand = (ServedSlot + Off) % Used;
+    if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
+      Next = Cand;
+      break;
+    }
+  }
+  if (Next <= ServedSlot)
+    ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
+  C.active = Next + 1;
+  C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
+  C.scans = 0;
+  C.nextRank = 0;
+  C.countdown = 0; // The next function's first call scans immediately.
+  C.watchdog = 0;
+}
+} // namespace
+
 /// Entry-scan gate, one call per instrumented function entry. Each core
 /// runs its own serial schedule: at most one function slot is active per
 /// core at a time, and a core only hands the slot over once it has
@@ -185,7 +212,17 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
     C.scans = 0;
     C.nextRank = 0;
     C.countdown = 0; // The first call after arming scans immediately.
+    C.watchdog = 0;
   } else if (C.active != Slot + 1) {
+#ifndef EJIT_FREESTANDING
+    // Host stubs call the gate directly, so the bounce is counted here; the
+    // freestanding stub counts inline and only calls on a trip.
+    if (EJIT_ASAN_WATCHDOG_CALLS != 0)
+      ++C.watchdog;
+#endif
+    if (EJIT_ASAN_WATCHDOG_CALLS != 0 &&
+        C.watchdog >= EJIT_ASAN_WATCHDOG_CALLS)
+      ejitAsanHandoff(C);
     return -1; // This core is serving another function.
   }
   if (C.countdown != 0) {
@@ -200,32 +237,10 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   ++C.scans;
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
+  C.watchdog = 0; // Progress: the stall watchdog restarts here.
   gEJitAsanState.slots[ServedSlot].scans.fetchAddRelaxed(1);
-  if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION) {
-    // Handoff: the next live slot, cyclic; dead slots are skipped for the
-    // same liveness reason as the arming above (a v1 deviation by design —
-    // a completion-driven handoff must never land on a slot that cannot
-    // scan). With the current slot always live the search always finds
-    // one, at worst the same slot re-armed alone.
-    uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
-    if (Used <= ServedSlot)
-      Used = ServedSlot + 1; // A stale slotsUsed read must not clip the search.
-    uint32_t Next = ServedSlot;
-    for (uint32_t Off = 1; Off <= Used; ++Off) {
-      const uint32_t Cand = (ServedSlot + Off) % Used;
-      if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
-        Next = Cand;
-        break;
-      }
-    }
-    if (Next <= ServedSlot)
-      ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
-    C.active = Next + 1;
-    C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
-    C.scans = 0;
-    C.nextRank = 0;
-    C.countdown = 0; // The next function's first call scans immediately.
-  }
+  if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION)
+    ejitAsanHandoff(C);
 #ifdef EJIT_FREESTANDING
   const uint32_t Core = EJitCoreId::current(); // Display mirror only.
 #endif
@@ -239,6 +254,7 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
     D.nextRank = C.nextRank;
     D.sweeps = C.sweeps;
     D.checks = C.checks;
+    D.watchdog = C.watchdog;
   }
   return Rank;
 }

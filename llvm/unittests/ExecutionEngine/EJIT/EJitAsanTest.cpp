@@ -505,6 +505,52 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   EJitCoreId::resetForTest();
 }
 
+TEST(EJitAsan, GateWatchdogRotatesOffStalledFunction) {
+  // The stall watchdog fires only with a nonzero threshold.
+  if (EJIT_ASAN_WATCHDOG_CALLS == 0)
+    GTEST_SKIP() << "test assumes EJIT_ASAN_WATCHDOG_CALLS >= 1";
+  resetAsanBlob();
+  const uint32_t SlotA = ejitAsanClaimSlot("fn_a");
+  const uint32_t SlotB = ejitAsanClaimSlot("fn_b");
+  ejitAsanSetSlotBound(SlotA, 1);
+  ejitAsanSetSlotBound(SlotB, 1);
+  EJitCoreId::setCurrentForTest(0);
+  // Core 0 arms and scans fn_a; fn_a then stops being called entirely.
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotA + 1u);
+  // Bounced calls accumulate on the host gate's reject path; one short of
+  // the threshold the schedule is still wedged on fn_a.
+  gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 2;
+  EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotA + 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, EJIT_ASAN_WATCHDOG_CALLS - 1);
+  // The threshold-crossing bounce force-rotates to the next live slot and
+  // resets the watchdog; the bouncing call itself still serves nothing.
+  EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotB + 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, 0u);
+  EXPECT_EQ(gEJitAsanHostCells[0].countdown, 0u); // Next fn_b call scans.
+  EJitCoreId::resetForTest();
+}
+
+TEST(EJitAsan, GateWatchdogResetOnScan) {
+  if (EJIT_ASAN_WATCHDOG_CALLS == 0 || EJIT_ASAN_SCAN_INTERVAL == 0)
+    GTEST_SKIP() << "test assumes nonzero watchdog and interval";
+  resetAsanBlob();
+  const uint32_t Slot = ejitAsanClaimSlot("fn");
+  ejitAsanSetSlotBound(Slot, 1);
+  EJitCoreId::setCurrentForTest(0);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Arm + first scan.
+  // A scan is progress: the accumulated pressure restarts from zero, so a
+  // progressing schedule never trips the watchdog.
+  gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 1;
+  for (unsigned K = 0; K < EJIT_ASAN_SCAN_INTERVAL; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0); // The next scan.
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, 0u);
+  EJitCoreId::resetForTest();
+}
+
 TEST(EJitAsan, GateBoundsRankRotationByArmedSnapshot) {
   // The one-scan-short loop and the single-handoff assertions assume a
   // budget of at least three scans.
