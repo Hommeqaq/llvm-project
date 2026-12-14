@@ -265,15 +265,12 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
 #endif
   if (Core < EJIT_ASAN_MAX_CORES) {
     EJitAsanCellShadow &D = gEJitAsanState.cellShadow[Core];
-    D.core = Core;
     D.active = C.active;
     D.bound = C.bound;
-    D.countdown = C.countdown;
     D.scans = C.scans;
     D.nextRank = C.nextRank;
     D.sweeps = C.sweeps;
     D.checks = C.checks;
-    D.watchdog = C.watchdog;
   }
   return Rank;
 }
@@ -758,7 +755,8 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       "entry_drift_checks=%llu entry_sites=%u/%d%s entry_sites_dropped=%llu "
       "fullscope_sites=%llu/%u%s "
       "fullscope_folded=%llu fullscope_changed=%llu "
-      "fullscope_samples=%llu drift_uncovered=%llu drift_dropped=%llu",
+      "fullscope_samples=%llu fullscope_sweeps=%llu "
+      "fullscope_cursor=%llu/%llu drift_uncovered=%llu drift_dropped=%llu",
       (unsigned long long)EntryChecks, (unsigned long long)EntryFoldedSites,
       (unsigned long long)EntryDriftSites,
       (unsigned long long)EntryDriftChanged,
@@ -769,6 +767,8 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       (unsigned long long)fullSites_.size(), MaxFullSites,
       FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,
       (unsigned long long)FullscopeChanged, (unsigned long long)FullscopeSamples,
+      (unsigned long long)fullSweeps_, (unsigned long long)fullCursor_,
+      (unsigned long long)fullSites_.size(),
       (unsigned long long)driftUncovered_, (unsigned long long)driftDropped_);
   if (Yield)
     Yield(YieldCtx, YieldDelayTicks);
@@ -864,8 +864,10 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
     // Fresh reference each step: a yield lets the worker consume compiles
     // whose merges append to (and may reallocate) fullSites_.
     EJitAsanFullSite &FS = fullSites_[fullCursor_];
-    if (++fullCursor_ == fullSites_.size())
+    if (++fullCursor_ == fullSites_.size()) {
       fullCursor_ = 0;
+      ++fullSweeps_;
+    }
     if (FS.folded)
       continue; // The version watch owns this address.
     const uint64_t V = readWatch(FS.address, FS.width, FS.littleEndian);

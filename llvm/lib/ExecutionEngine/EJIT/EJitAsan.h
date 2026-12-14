@@ -237,6 +237,7 @@ private:
   std::vector<EJitAsanFullSite> fullSites_;
   DenseMap<uintptr_t, uint32_t> fullIndex_;
   size_t fullCursor_ = 0;
+  uint64_t fullSweeps_ = 0;
   uint64_t driftUncovered_ = 0;
   uint64_t driftDropped_ = 0;
   unsigned retainedWatches_ = 0;

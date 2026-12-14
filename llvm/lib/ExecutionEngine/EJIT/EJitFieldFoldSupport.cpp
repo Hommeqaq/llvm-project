@@ -3389,6 +3389,7 @@ void EJitFieldFoldSupport::initBoundArgumentPropagation(Module &M) {
               {Offset->getZExtValue(), Size->getZExtValue()});
       }
     }
+    State.periodName = BoundPeriodName;
 
     if (!BoundPeriodName.empty()) {
       bool Changed;

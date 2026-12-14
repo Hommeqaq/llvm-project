@@ -1645,12 +1645,32 @@ ejit_status_t ejit_asan_rotation_status(void) {
       ++DriftSites;
   EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u drift_sites=%u",
                 UsedSlots, EJIT_ASAN_MAX_SLOTS, Sites, DriftSites);
-  // One line per function: the per-function scan status.
+  // One line per function: the aggregate scan status, joined with the
+  // serving core's in-flight progress (x/scans-per-function) from the
+  // scan-time mirror when some core is armed on the slot (lowest core id
+  // wins; no scratch arrays — the diagnostic runs on the caller's stack).
   for (uint32_t I = 0; I < UsedSlots && I < EJIT_ASAN_MAX_SLOTS; ++I) {
     const EJitAsanSlot &S = gEJitAsanState.slots[I];
-    EJIT_DIAG_RAW("[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u scans=%u",
-                  I, S.name, S.boundCount.loadRelaxed(),
-                  S.activeSites.loadRelaxed(), S.scans.loadRelaxed());
+    uint32_t InflightCore = kEJitAsanNoSlot, InflightScans = 0;
+    for (uint32_t K = 0; K < EJIT_ASAN_MAX_CORES; ++K) {
+      const EJitAsanCellShadow &D = gEJitAsanState.cellShadow[K];
+      if (D.active == I + 1) {
+        InflightCore = K;
+        InflightScans = D.scans;
+        break;
+      }
+    }
+    if (InflightCore == kEJitAsanNoSlot)
+      EJIT_DIAG_RAW("[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u scans=%u",
+                    I, S.name, S.boundCount.loadRelaxed(),
+                    S.activeSites.loadRelaxed(), S.scans.loadRelaxed());
+    else
+      EJIT_DIAG_RAW(
+          "[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u scans=%u "
+          "inflight=%u/%u core=%u",
+          I, S.name, S.boundCount.loadRelaxed(),
+          S.activeSites.loadRelaxed(), S.scans.loadRelaxed(),
+          InflightScans, EJIT_ASAN_SCANS_PER_FUNCTION, InflightCore);
     ejitDiagPrintThrottle();
   }
   // Cores that never served a scan stay silent to keep the serial ring
@@ -1665,10 +1685,9 @@ ejit_status_t ejit_asan_rotation_status(void) {
         Slot < UsedSlots ? gEJitAsanState.slots[Slot].name : "";
     EJIT_DIAG_RAW(
         "[EJIT-ASAN] rotation core=%u slot=%u(%s) bound=%u rank_next=%u "
-        "skip=%u/%u scans=%u/%u sweeps=%u checks=%u wd=%u",
-        D.core, Slot, Name, D.bound, D.nextRank, D.countdown,
-        EJIT_ASAN_SCAN_INTERVAL, D.scans, EJIT_ASAN_SCANS_PER_FUNCTION,
-        D.sweeps, D.checks, D.watchdog);
+        "scans=%u/%u sweeps=%u checks=%u",
+        I, Slot, Name, D.bound, D.nextRank, D.scans,
+        EJIT_ASAN_SCANS_PER_FUNCTION, D.sweeps, D.checks);
     ejitDiagPrintThrottle();
   }
   return EJIT_OK;

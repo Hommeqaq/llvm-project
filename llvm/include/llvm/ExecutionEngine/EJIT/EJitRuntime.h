@@ -600,11 +600,12 @@ void ejit_print_mayconst_ranking(void);
 ejit_status_t ejit_asan_dump(void);
 
 /// Print a snapshot of the EJIT-ASAN entry-scan scheduling through the
-/// platform log: the serving-switch state, the claimed function-slot table
-/// (one line per function with its aggregate scan count), and one line per
-/// core that has ever served a scan — its active slot (with function name),
-/// argument-rank rotation, skip progress, scan progress toward the handoff
-/// budget, completed sweeps, and scans served. Read-only, callable from any
+/// platform log: the claimed function-slot table — one line per function
+/// with its aggregate scan count and, while some core is armed on it, that
+/// core's in-flight progress toward the handoff budget — and one line per
+/// core that has ever served a scan: its active slot (with function name),
+/// argument-rank rotation, scan progress toward the handoff budget,
+/// completed sweeps, and scans served. Read-only, callable from any
 /// core at any time; cores that never served a scan stay silent. Returns
 /// EJIT_ERR_DISABLED in builds without the feature.
 ejit_status_t ejit_asan_rotation_status(void);

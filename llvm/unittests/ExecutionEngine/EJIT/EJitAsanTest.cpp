@@ -1895,6 +1895,12 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   EXPECT_NE(First.find("fullscope_folded=1"), std::string::npos);
   EXPECT_NE(First.find("fullscope_changed=0"), std::string::npos);
   EXPECT_NE(First.find(SamplesAfter(1)), std::string::npos);
+  // The worker's full-scope sweep position: one slice advances the cursor
+  // by the step budget, so 2 sites wrap PerDump times and the cursor
+  // returns to the table head.
+  EXPECT_NE(First.find("fullscope_sweeps=" + std::to_string(PerDump)),
+            std::string::npos);
+  EXPECT_NE(First.find("fullscope_cursor=0/2"), std::string::npos);
   EXPECT_NE(First.find("drift_uncovered=0"), std::string::npos);
   // Never-changed site: the full row prints at VERBOSE only.
   ejit_set_log_level(EJIT_LOG_VERBOSE);
@@ -1955,19 +1961,21 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slots=1/"), std::string::npos);
   EXPECT_NE(Out.find("drift_sites=0"), std::string::npos);
   // The per-function scan status prints at INFO: one line per claimed
-  // function with its aggregate scan count.
+  // function with its aggregate scan count, joined with the serving
+  // core's in-flight progress toward the handoff budget.
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slot=0(probe) bound=2 sites=0 "
-                    "scans=" + std::to_string(C0.scans)),
+                    "scans=" + std::to_string(C0.scans) +
+                    " inflight=" + std::to_string(C0.scans) + "/" +
+                    std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION) + " core=0"),
             std::string::npos);
-  // The per-core line: skip progress, scan progress, sweep and volume.
+  // The per-core line: scan progress, sweep and volume. The skip countdown
+  // and watchdog are live per-core state the scan-time mirror cannot
+  // carry, so they are not printed at all.
   EXPECT_NE(Out.find("rotation core=0"), std::string::npos);
   EXPECT_NE(Out.find("slot=0(probe)"), std::string::npos);
   EXPECT_NE(Out.find("rank_next=1"), std::string::npos);
-  // The mirror updates at scan frequency, so the printed skip progress is
-  // the at-scan interval head, not the live countdown.
-  EXPECT_NE(Out.find("skip=" + std::to_string(EJIT_ASAN_SCAN_INTERVAL) + "/" +
-                     std::to_string(EJIT_ASAN_SCAN_INTERVAL)),
-            std::string::npos);
+  EXPECT_EQ(Out.find("skip="), std::string::npos);
+  EXPECT_EQ(Out.find("wd="), std::string::npos);
   EXPECT_NE(Out.find("scans=" + std::to_string(C0.scans) + "/" +
                      std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION)),
             std::string::npos);

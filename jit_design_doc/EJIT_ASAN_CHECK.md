@@ -49,14 +49,14 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_WATCHDOG_CALLS` | 50000 | entry scan: bounced calls (calls of non-served functions) a core tolerates without a scan before the gate force-rotates to the next live function; resets on every scan, 0 = off |
 | `EJIT_ASAN_MAX_SLOTS` | 192 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
-| `EJIT_ASAN_MAX_SITES` | 20000 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log. Sites are slim (35B: the slot table holds the names) — the blob is ~1.45MB at the defaults |
+| `EJIT_ASAN_MAX_SITES` | 20000 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log. Sites are slim (32B: the slot table holds the names) — the blob is ~1.44MB at the defaults |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
 
 ## Memory footprint
 
 | region | what | size |
 |---|---|---|
-| shared `.mc_shared` (one per boot, the blob) | `gEJitAsanState`: 20000 slim sites (~71B each incl. sticky), 192 slots (name + period table + counters), 64 cell mirrors | **1.44MB** at the default knobs (assert-capped at 2MB; scales linearly with `EJIT_ASAN_MAX_SITES`, ~71KB per 1000 sites) |
+| shared `.mc_shared` (one per boot, the blob) | `gEJitAsanState`: 20000 slim sites (72B each incl. sticky), 192 slots (name + period table + counters), 64 cell mirrors | **1.44MB** at the default knobs (assert-capped at 2MB; scales linearly with `EJIT_ASAN_MAX_SITES`, ~70KB per 1000 sites) |
 | per-core private (every core, plain `.bss`) | `__ejit_asan_cell`: the rotation schedule (active/bound/countdown/scans/nextRank/sweeps/checks/watchdog) | **64B** per core |
 | worker-owner heap only | `fullSites_` full-scope table | **136B per watched field**, linear in coverage (4096 sites ≈ 544KB at the cap); the folded-watch table (352B/watch) stays empty in ASAN mode |
 | worker-owner heap only | `live_`/`pending_` version records | linear in compiled versions (request + capture vectors; transient, bounded by `EJIT_ASAN_MAX_VERSIONS`) |
@@ -315,7 +315,10 @@ sufficient means no FULL and a watermark well under the cap),
 `entry_drift_sites` (every published drift site), `entry_drift_changed`
 (sites with a frozen record), `entry_drift_checks` (drift observations),
 `fullscope_sites=<n>/<cap>` (FULL marker), `fullscope_folded`,
-`fullscope_changed`, `fullscope_samples`, `drift_uncovered` (includes the
+`fullscope_changed`, `fullscope_samples`, `fullscope_sweeps` (completed
+passes over the full-scope table) and `fullscope_cursor=<pos>/<n>` (the
+current sweep position — the worker-scan progress percentage),
+`drift_uncovered` (includes the
 expected `fold-suppressed-asan` noise in ASAN mode), `drift_dropped`.
 A `probe:` line with the dormant folded tier's aggregates (`versions`,
 `staged`, `watches`, `checked_active`, `checks`, `mismatch_samples`,
@@ -328,17 +331,21 @@ header, the per-slot lines, and the per-core lines all print at INFO
 (and are throttled like every other dump loop):
 
 ```text
-[EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5
-[EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
-[EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
-  skip=6400/6400 scans=128/128 sweeps=1 checks=1543 wd=0
+[EJIT-ASAN] rotation slots=2/192 sites=8 drift_sites=8
+[EJIT-ASAN] rotation slot=0(ejit_asan_bound_probe) bound=1 sites=2 scans=4521
+[EJIT-ASAN] rotation slot=1(fn_c) bound=2 sites=6 scans=3310 inflight=43/128 core=16
+[EJIT-ASAN] rotation core=16 slot=1(fn_c) bound=2 rank_next=1
+  scans=43/128 sweeps=1 checks=1543
 ```
 
-The per-slot line carries the per-function scan status (the aggregate
-scans every core has served for it); the per-core line carries the
-core's active function, its next argument rank, the skip progress, the
-scan progress toward the handoff budget, completed sweeps, and the
-scans served.
+The per-slot line carries the per-function scan status: the aggregate
+scans every core has served for it, plus — while some core is armed on
+the slot — that core's in-flight progress toward the handoff budget
+(`inflight=x/128 core=N`). The per-core line carries the core's active
+function, its next argument rank, the scan progress toward the handoff
+budget, completed sweeps, and the scans served. The live skip countdown
+and watchdog are per-core private state that only changes between
+scans, so they are not mirrored and not printed.
 
 ## Coverage and contract
 
@@ -421,7 +428,7 @@ them.
    entry_drift_checks>0` with the
    full-scope counters at zero (no seeded sites in this demo shape).
 9. Any core: `ejit_asan_rotation_status` — header with
-   `drift_sites=2`, per-slot lines with `scans=` at
-   INFO, per-core `skip=/scans=/sweeps=/checks=` lines.
+   `drift_sites=2`, per-slot lines with `scans=` (and `inflight=` while
+   served) at INFO, per-core `scans=/sweeps=/checks=` lines.
 
 Reboot before repeating; the injection commands are diagnostic-only.

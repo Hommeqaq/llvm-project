@@ -128,8 +128,8 @@ struct EJitAsanSlot {
 // pair. Written by the worker at emit time and published with storeRelease;
 // the mismatch hook on any core consumes it with loadAcquire.
 // Slim on purpose: names live in the slot table once (the dump joins by
-// slot), so one site costs 35 bytes of shared memory instead of 193 — the
-// budget buys ~5x more coverage for the same .mc_shared footprint.
+// slot), so one site costs 32 bytes of shared memory instead of 193 — the
+// budget buys ~6x more coverage for the same .mc_shared footprint.
 struct EJitAsanSite {
   uint8_t slot;      // Owning rotation slot: joins to slots[slot].name.
   uint8_t periodId;  // Index into the per-slot period table (below).
@@ -165,17 +165,17 @@ struct EJitAsanSticky {
 // Scan-time display mirror of one core's cell. The cell itself is
 // per-core private, so the gate copies it here on every scan for the
 // rotation-status diagnostic and the dump's entry_checks aggregate — written
-// at scan frequency only, never on the hot path.
+// at scan frequency only, never on the hot path. The array index is the
+// core id; the live countdown and watchdog are not mirrored because they
+// only change between scans, so a scan-time copy would always show them
+// reset.
 struct EJitAsanCellShadow {
-  uint32_t core;
   uint32_t active;
   uint32_t bound;
-  uint32_t countdown;
   uint32_t scans;
   uint32_t nextRank;
   uint32_t sweeps;
   uint32_t checks;
-  uint32_t watchdog;
 };
 
 struct EJitAsanState {
@@ -200,7 +200,7 @@ static_assert(std::is_trivially_destructible_v<EJitAsanState>,
 // The blob lands in the inter-core shared window (.mc_shared on the board);
 // keep its footprint visible at compile time and shrink it via the
 // EJIT_ASAN_* knobs rather than silently growing past the budget. At the
-// default knobs (192 slots / 20000 slim sites) it is ~1.45MB.
+// default knobs (192 slots / 20000 slim sites) it is ~1.44MB.
 static_assert(sizeof(EJitAsanState) <= 2 * 1024 * 1024,
               "gEJitAsanState exceeds the documented 2MB shared budget");
 
