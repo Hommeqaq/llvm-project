@@ -46,10 +46,25 @@ All parts report through the same dump; rows carry their source
 | `EJIT_ASAN_MAX_VERSIONS` | 1024 | worker-probe: simultaneous tracked-version budget |
 | `EJIT_ASAN_SCAN_INTERVAL` | 6400 | entry scan: calls a core skips between two scans of the active function (0 = every call scans) |
 | `EJIT_ASAN_SCANS_PER_FUNCTION` | 128 | entry scan: scans a core serves a function before handing the core to the next function |
-| `EJIT_ASAN_MAX_SLOTS` | 64 | entry stub: rotation function-slot table capacity |
+| `EJIT_ASAN_WATCHDOG_CALLS` | 50000 | entry scan: bounced calls (calls of non-served functions) a core tolerates without a scan before the gate force-rotates to the next live function; resets on every scan, 0 = off |
+| `EJIT_ASAN_MAX_SLOTS` | 192 | entry stub: rotation function-slot table capacity |
 | `EJIT_ASAN_MAX_CORES` | 64 | entry stub: display-mirror capacity (in [1, 256]); on the board every core scans regardless, cores at or above it just get no rotation-status line |
-| `EJIT_ASAN_MAX_SITES` | 512 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log |
+| `EJIT_ASAN_MAX_SITES` | 20000 | entry stub: emitted-site budget; monotonic per boot, overrun drops the NEWEST capture with a log. Sites are slim (35B: the slot table holds the names) — the blob is ~1.45MB at the defaults |
 | `EJIT_ASAN_MAX_FULLSITES` | 4096 | full-scope drift watch: registered field-instance budget, merged per boot, dedup by address; overrun drops the capture's remaining sites with a log |
+
+## Memory footprint
+
+| region | what | size |
+|---|---|---|
+| shared `.mc_shared` (one per boot, the blob) | `gEJitAsanState`: 20000 slim sites (~71B each incl. sticky), 192 slots (name + period table + counters), 64 cell mirrors | **1.44MB** at the default knobs (assert-capped at 2MB; scales linearly with `EJIT_ASAN_MAX_SITES`, ~71KB per 1000 sites) |
+| per-core private (every core, plain `.bss`) | `__ejit_asan_cell`: the rotation schedule (active/bound/countdown/scans/nextRank/sweeps/checks/watchdog) | **64B** per core |
+| worker-owner heap only | `fullSites_` full-scope table | **136B per watched field**, linear in coverage (4096 sites ≈ 544KB at the cap); the folded-watch table (352B/watch) stays empty in ASAN mode |
+| worker-owner heap only | `live_`/`pending_` version records | linear in compiled versions (request + capture vectors; transient, bounded by `EJIT_ASAN_MAX_VERSIONS`) |
+| per compiled function | entry-stub instructions in the JIT code pool | a handful of instructions: one load+cmp+br per call site, the scan block only on the served path |
+
+Non-owner cores pay nothing beyond the 64B cell and the stub; everything
+they need on the hot path (schedule word) is core-private and the evidence
+they write lands in the shared blob only at scan frequency.
 
 The aarch64_be preset pins all of the above. The build knob compiles the
 feature in; USE is the mode itself — one step:
@@ -79,7 +94,7 @@ Per instrumented call, the stub costs:
 
 | caller | cost |
 |---|---|
-| a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch — no call, no write, no shared traffic |
+| a NON-served function (the vast majority) | one private load of the per-core schedule word, a compare, a branch, plus one private load/store counting the stall watchdog — no call, no shared traffic |
 | the served function, between scans | one more private load and store (the skip countdown) |
 | the served function, on a scan (every 6401st call at the default interval) | the gate call plus the field loads and hook calls |
 
@@ -129,7 +144,8 @@ emitter splits the function's entry block and emits one merged stub:
 ```text
 head:   %act = load @__ejit_asan_cell.active   ; private, one constant load
         %act == 0 or == this stub's slot+1?
-        no  -> cont                            ; a non-served call is done
+        no  -> count the bounced call; at the watchdog threshold,
+               call the gate (forced rotation)  ; else straight to cont
 served: %cd = load @__ejit_asan_cell.countdown ; private, plain access
         %cd != 0 -> store (%cd-1) -> cont      ; interval skip, no call
 gate:   %sub = call i32 @__ejit_asan_gate(i32 %slot)
@@ -163,10 +179,15 @@ slots (claimed but never registered) are never armed and are skipped at
 handoff — a deliberate deviation from v1's "no dead-slot skip": a
 completion-driven handoff that lands on a dead slot would wait forever
 for scans that can never happen. Cores beyond `EJIT_ASAN_MAX_CORES`
-keep scanning without a rotation-status line. One wedge remains by
-design: a core whose armed function stops being called never hands off
-(no timeout) — a stuck `rotation core=N` line is a scheduling
-observation, not a gate bug. The per-core display reads a scan-time
+keep scanning without a rotation-status line. The stall watchdog bounds
+the cold-function wedge: `EJIT_ASAN_WATCHDOG_CALLS` bounced calls (calls
+of functions the core is not serving — exactly what keeps arriving when
+the served function goes cold) without a single scan force the same
+rotation the scan budget performs, so a cold armed function holds the
+core for at most that many calls. A progressing schedule resets the
+counter on every scan and never trips it; a stuck `rotation core=N`
+line is a scheduling observation only while no calls arrive at all. The
+per-core display reads a scan-time
 mirror (the cells themselves are per-core private); a line is current
 as of that core's last scan.
 
@@ -287,6 +308,9 @@ frontend excludes (volatile, union, bitfield).
 
 Stats lines: the `drift:` line carries the live evidence:
 `entry_checks` (scans served, aggregated through the display mirror),
+`entry_sites=<used>/<cap>` (the site-budget watermark; a ` FULL` marker
+and `entry_sites_dropped=` answer "was the budget enough" — sizing
+sufficient means no FULL and a watermark well under the cap),
 `entry_folded_sites`,
 `entry_drift_sites` (every published drift site), `entry_drift_changed`
 (sites with a frozen record), `entry_drift_checks` (drift observations),
@@ -307,7 +331,7 @@ header, the per-slot lines, and the per-core lines all print at INFO
 [EJIT-ASAN] rotation slots=2/64 sites=5 drift_sites=5
 [EJIT-ASAN] rotation slot=1(ejit_asan_bound_probe) bound=1 sites=2 scans=128
 [EJIT-ASAN] rotation core=16 slot=1(ejit_asan_bound_probe) bound=1 rank_next=0
-  skip=6400/6400 scans=128/128 sweeps=1 checks=1543
+  skip=6400/6400 scans=128/128 sweeps=1 checks=1543 wd=0
 ```
 
 The per-slot line carries the per-function scan status (the aggregate

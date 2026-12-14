@@ -289,6 +289,16 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EJIT_DIAG_VERBOSE("[EJIT-ASAN] entry stub skipped %u fold(s) owned by "
                       "other module functions fn=%s",
                       Foreign, Ctx.fnName.c_str());
+  // Claim the slot only when at least one site can still publish: a
+  // budget-exhausted compile claiming a slot would park a bound=0 dead slot
+  // (or worse, rename a dead slot and bury the previous claimant's trace).
+  const uint32_t SiteWatermark = gEJitAsanState.siteCounter.loadRelaxed();
+  if (SiteWatermark >= EJIT_ASAN_MAX_SITES) {
+    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: site budget full (cap=%d) "
+              "fn=%s folds=%zu",
+              EJIT_ASAN_MAX_SITES, Ctx.fnName.c_str(), Cap->entryFolds.size());
+    return;
+  }
   const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
   if (Slot == kEJitAsanNoSlot) {
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
@@ -371,7 +381,30 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
       B.CreateICmpEQ(Act, B.getInt32(0), "asan.idle"),
       B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "asan.mine"), "asan.go");
   BasicBlock *Served = BasicBlock::Create(C, "asan.served", F, Cont);
+#if EJIT_ASAN_WATCHDOG_CALLS != 0
+  // Stall watchdog on the bounce path: count the bounced calls (this is
+  // exactly the wedge symptom — the served function is not being called)
+  // and let the gate force-rotate the schedule once a full window of them
+  // accumulates without a single scan.
+  BasicBlock *Wd = BasicBlock::Create(C, "asan.wd", F, Cont);
+  BasicBlock *WdGate = BasicBlock::Create(C, "asan.wdgate", F, Cont);
+  B.CreateCondBr(Go, Served, Wd);
+  B.SetInsertPoint(Wd);
+  auto *WdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, watchdog)), "asan.cwd");
+  Value *W = B.CreateAlignedLoad(B.getInt32Ty(), WdAddr, Align(4), "asan.w");
+  Value *W2 = B.CreateAdd(W, B.getInt32(1), "asan.w2");
+  B.CreateAlignedStore(W2, WdAddr, Align(4));
+  B.CreateCondBr(
+      B.CreateICmpUGE(W2, B.getInt32(EJIT_ASAN_WATCHDOG_CALLS), "asan.trip"),
+      WdGate, Cont);
+  B.SetInsertPoint(WdGate);
+  B.CreateCall(Gate, {B.getInt32(Slot)});
+  B.CreateBr(Cont);
+#else
   B.CreateCondBr(Go, Served, Cont);
+#endif
   B.SetInsertPoint(Served);
   // Interval skip, inline on the private cell: a plain load and store, the
   // owning core is the only writer.
